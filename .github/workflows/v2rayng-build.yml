@@ -68,13 +68,21 @@ jobs:
           cd v2rayNG/AndroidLibXrayLite
           sed -i 's|^replace github.com/xtls/xray-core|// &|' go.mod
           go get github.com/xtls/xray-core@main
-          mkdir -p assets data
+          mkdir -p assets
 
-          sed -i -e '30s|Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip\.dat|VariatezzZ/geoip/releases/latest/download/geoip.dat|' gen_assets.sh
-          sed -i -e '36s|raw\.githubusercontent\.com/Loyalsoldier/geoip/release/geoip-only-cn-private\.dat|github.com/VariatezzZ/geoip/releases/latest/download/geoip-only-cn-private.dat|' gen_assets.sh
-          sed -i 's|Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite\.dat|VariatezzZ/geosite/releases/latest/download/geosite.dat|g' gen_assets.sh
-          bash gen_assets.sh download
-          cp -v data/*.dat assets/ 2>/dev/null || true
+          curl --fail --silent --show-error --location --retry 3 \
+            --output assets/geoip.dat \
+            https://github.com/VariatezzZ/geoip/releases/latest/download/geoip.dat
+          curl --fail --silent --show-error --location --retry 3 \
+            --output assets/geoip-only-cn-private.dat \
+            https://github.com/VariatezzZ/geoip/releases/latest/download/geoip-only-cn-private.dat
+          curl --fail --silent --show-error --location --retry 3 \
+            --output assets/geosite.dat \
+            https://github.com/VariatezzZ/geosite/releases/latest/download/geosite.dat
+
+          test -s assets/geoip.dat
+          test -s assets/geoip-only-cn-private.dat
+          test -s assets/geosite.dat
 
           export GOPATH=$HOME/go
           export PATH=$PATH:$HOME/go/bin
