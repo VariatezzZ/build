@@ -44,7 +44,10 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: 'stable'
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            v2rayNG/AndroidLibXrayLite/go.mod
+            v2rayNG/AndroidLibXrayLite/go.sum
 
       # 自编译 hev-socks5-tunnel
       - name: Compile libhevtun
@@ -97,6 +100,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
 
       - name: Decode Keystore
         uses: timheuer/base64-to-file@v2.0.0
