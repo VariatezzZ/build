@@ -61,7 +61,7 @@ jobs:
         fi
         for p in "${patches[@]}"; do
           echo "Applying $(basename "$p")"
-          git apply --verbose --whitespace=nowarn "$p"
+          git apply --verbose --whitespace=nowarn --ignore-whitespace "$p"
         done
         mkdir -p objs/lib
         cd objs/lib
@@ -82,7 +82,7 @@ jobs:
         fi
         for p in "${patches[@]}"; do
           echo "Applying $(basename "$p")"
-          git apply --verbose --whitespace=nowarn "$p"
+          git apply --verbose --whitespace=nowarn --ignore-whitespace "$p"
         done
         cd ..
 
