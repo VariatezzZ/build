@@ -6,11 +6,16 @@ on:
   push:
     paths:
       - ".github/workflows/windows-build-nginx.yml"
+      - "patches/nginx/**"
+      - "patches/headers-more-nginx-module/**"
 
 jobs:
   windows-x64-build:
    runs-on: windows-2022
    steps:
+    - name: Checkout build repository
+      uses: actions/checkout@v4
+
     - name: Get MSVC environment
       shell: pwsh
       run: |
@@ -46,9 +51,18 @@ jobs:
     - name: Download dependencies
       shell: msys2 {0}
       run: |
+        set -euo pipefail
         cd nginx
-        curl -fSL --retry 3 --retry-delay 5 -OL https://raw.githubusercontent.com/VariatezzZ/build/refs/heads/main/nginx.patch
-        git apply nginx.patch
+        shopt -s nullglob
+        patches=(../patches/nginx/*.patch)
+        if [ ${#patches[@]} -eq 0 ]; then
+          echo "No nginx patches found" >&2
+          exit 1
+        fi
+        for p in "${patches[@]}"; do
+          echo "Applying $(basename "$p")"
+          git apply --verbose --whitespace=nowarn "$p"
+        done
         mkdir -p objs/lib
         cd objs/lib
         curl -fSL --retry 3 --retry-delay 5 -OL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.gz
@@ -58,12 +72,25 @@ jobs:
         tar xf zlib-1.3.2.tar.gz && mv zlib-1.3.2 zlib
         tar xf openssl-4.0.3.tar.gz && mv openssl-4.0.3 openssl
         cd -
-        git clone https://github.com/aperezdc/ngx-fancyindex.git
-        git clone https://github.com/openresty/headers-more-nginx-module.git
+        git clone --depth 1 https://github.com/aperezdc/ngx-fancyindex.git
+        git clone --depth 1 https://github.com/openresty/headers-more-nginx-module.git
         cd headers-more-nginx-module
-        curl -fSL --retry 3 --retry-delay 5 -OL https://raw.githubusercontent.com/VariatezzZ/build/refs/heads/main/headers-more-nginx-module.patch
-        git apply headers-more-nginx-module.patch
+        patches=(../../patches/headers-more-nginx-module/*.patch)
+        if [ ${#patches[@]} -eq 0 ]; then
+          echo "No headers-more patches found" >&2
+          exit 1
+        fi
+        for p in "${patches[@]}"; do
+          echo "Applying $(basename "$p")"
+          git apply --verbose --whitespace=nowarn "$p"
+        done
         cd ..
+
+    - name: Configure nginx
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        cd nginx
         auto/configure \
           --with-cc=cl \
           --builddir=objs \
@@ -99,14 +126,12 @@ jobs:
         # NGX_CC_VER 由首步经 GITHUB_ENV 透传（含 for x64），此处仅确认架构已对齐
         grep 'OPENSSL_TARGET' objs/Makefile
         which nasm && nasm -v || echo "WARN: nasm missing, asm build may fail"
-        cd ..
 
     - name: Build nginx
       shell: cmd
       run: |
         cd nginx
         call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-        set CL=/WX-
         nmake
 
     - name: Prepare packing
@@ -114,7 +139,6 @@ jobs:
       run: |
         set -eu
         cd nginx
-        mkdir -p temp logs
         mv docs/html .
         mv objs/nginx.exe .
         ./nginx.exe -V
@@ -131,11 +155,9 @@ jobs:
         name: nginx
         if-no-files-found: error
         path: |
-          ${{ GITHUB.WORKSPACE }}/nginx/nginx.exe
-          ${{ GITHUB.WORKSPACE }}/nginx/conf
-          ${{ GITHUB.WORKSPACE }}/nginx/contrib
-          ${{ GITHUB.WORKSPACE }}/nginx/docs
-          ${{ GITHUB.WORKSPACE }}/nginx/html
-          ${{ GITHUB.WORKSPACE }}/nginx/logs
-          ${{ GITHUB.WORKSPACE }}/nginx/temp
+          ${{ github.workspace }}/nginx/nginx.exe
+          ${{ github.workspace }}/nginx/conf
+          ${{ github.workspace }}/nginx/contrib
+          ${{ github.workspace }}/nginx/docs
+          ${{ github.workspace }}/nginx/html
         retention-days: 7

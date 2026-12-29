@@ -5,7 +5,7 @@ on:
   push:
     paths:
       - ".github/workflows/simple-live-build.yml"
-      - "patches/**"
+      - "patches/simple-live/**"
 env:
   JAVA_VERSION: "17"
   ANDROID_API_LEVEL: "36"

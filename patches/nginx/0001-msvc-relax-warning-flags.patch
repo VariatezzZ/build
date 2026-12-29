@@ -1,0 +1,17 @@
+diff --git a/auto/cc/msvc b/auto/cc/msvc
+index 1d18547..cba3733 100644
+--- a/auto/cc/msvc
++++ b/auto/cc/msvc
+@@ -91,10 +91,10 @@ CFLAGS="$CFLAGS $CPU_OPT"
+ 
+ # warnings
+ 
+-CFLAGS="$CFLAGS -W4"
++CFLAGS="$CFLAGS -W3"
+ 
+ # stop on warning
+-CFLAGS="$CFLAGS -WX"
++#CFLAGS="$CFLAGS -WX"
+ 
+ # disable logo
+ CFLAGS="$CFLAGS -nologo"

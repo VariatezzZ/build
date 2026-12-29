@@ -22,15 +22,6 @@ index 983be5b..c996945 100644
  #include "ddebug.h"
  
  
-@@ -784,7 +785,7 @@ ngx_http_set_builtin_multi_header(ngx_http_request_t *r,
- 
-         dd("clear multi-value headers: %d", nelts);
- #endif
--        
-+
-         *headers = NULL;
-     }
- 
 diff --git a/src/ngx_http_headers_more_headers_out.c b/src/ngx_http_headers_more_headers_out.c
 index 2a95b5f..6b72120 100644
 --- a/src/ngx_http_headers_more_headers_out.c
