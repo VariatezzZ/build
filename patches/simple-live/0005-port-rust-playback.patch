@@ -416,7 +416,7 @@ index 2cf15d2..eccce96 100644
          throw CoreError(e.message ?? "",
 diff --git a/simple_live_core/lib/src/common/playback_utils.dart b/simple_live_core/lib/src/common/playback_utils.dart
 new file mode 100644
-index 0000000..428a4a0
+index 0000000..e4c95bb
 --- /dev/null
 +++ b/simple_live_core/lib/src/common/playback_utils.dart
 @@ -0,0 +1,269 @@
@@ -459,7 +459,7 @@ index 0000000..428a4a0
 +    return value >= 0 ? value : null;
 +  }
 +  if (value is double) {
-+    if (!value.isFinite || value.fract() != 0) {
++    if (!value.isFinite || value != value.truncateToDouble()) {
 +      return null;
 +    }
 +    final result = value.toInt();
@@ -690,7 +690,7 @@ index 0000000..428a4a0
 +      .join("&");
 +}
 diff --git a/simple_live_core/lib/src/douyin_site.dart b/simple_live_core/lib/src/douyin_site.dart
-index 202c524..0d76251 100644
+index 202c524..f30786f 100644
 --- a/simple_live_core/lib/src/douyin_site.dart
 +++ b/simple_live_core/lib/src/douyin_site.dart
 @@ -4,6 +4,7 @@ import 'dart:math';
@@ -750,7 +750,7 @@ index 202c524..0d76251 100644
 +            : mapValue(streamUrl["live_core_sdk_data"]);
 +        final pull = core == null ? null : mapValue(core["pull_data"]);
 +        final streamData = pull == null ? null : pull["stream_data"];
-+        if (pull != null && streamData is String && streamData.startsWith('$')) {
++        if (pull != null && streamData is String && streamData.startsWith(r'$')) {
 +          final resolved = _resolvePaceText(result, streamData);
 +          if (resolved != null) {
 +            pull["stream_data"] = resolved;
@@ -764,7 +764,7 @@ index 202c524..0d76251 100644
 +  }
 +
 +  String? _resolvePaceText(String doc, String reference) {
-+    if (!reference.startsWith('$')) {
++    if (!reference.startsWith(r'$')) {
 +      return null;
 +    }
 +    final id = reference.substring(1);
