@@ -1,0 +1,2906 @@
+diff --git a/simple_live_core/lib/src/bilibili_site.dart b/simple_live_core/lib/src/bilibili_site.dart
+index f67c79d..23e5430 100644
+--- a/simple_live_core/lib/src/bilibili_site.dart
++++ b/simple_live_core/lib/src/bilibili_site.dart
+@@ -3,6 +3,7 @@ import 'dart:convert';
+ import 'package:crypto/crypto.dart';
+ import 'package:simple_live_core/src/common/convert_helper.dart';
+ import 'package:simple_live_core/src/common/http_client.dart';
++import 'package:simple_live_core/src/common/playback_utils.dart';
+ import 'package:simple_live_core/src/danmaku/bilibili_danmaku.dart';
+ import 'package:simple_live_core/src/interface/live_danmaku.dart';
+ import 'package:simple_live_core/src/interface/live_site.dart';
+@@ -126,84 +127,272 @@ class BiliBiliSite implements LiveSite {
+   @override
+   Future<List<LivePlayQuality>> getPlayQualites(
+       {required LiveRoomDetail detail}) async {
+-    List<LivePlayQuality> qualities = [];
+-    var result = await HttpClient.instance.getJson(
+-      "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo",
+-      queryParameters: {
+-        "room_id": detail.roomId,
+-        "protocol": "0,1",
+-        "format": "0,1,2",
+-        "codec": "0,1",
+-        "platform": "web",
+-      },
+-      header: await getHeader(),
+-    );
+-    var qualitiesMap = <int, String>{};
+-    for (var item in result["data"]["playurl_info"]["playurl"]["g_qn_desc"]) {
+-      qualitiesMap[int.tryParse(item["qn"].toString()) ?? 0] =
+-          item["desc"].toString();
+-    }
+-
+-    for (var item in result["data"]["playurl_info"]["playurl"]["stream"][0]
+-        ["format"][0]["codec"][0]["accept_qn"]) {
+-      var qualityItem = LivePlayQuality(
+-        quality: qualitiesMap[item] ?? "未知清晰度",
+-        data: item,
+-      );
+-      qualities.add(qualityItem);
+-    }
+-    return qualities;
++    final result = await _getPlayInfo(detail.roomId, "10000");
++    final selection = _selectPlayback(result, null);
++    return selection.qualities;
+   }
+ 
+   @override
+   Future<LivePlayUrl> getPlayUrls(
+       {required LiveRoomDetail detail,
+       required LivePlayQuality quality}) async {
+-    List<String> urls = [];
+-    var result = await HttpClient.instance.getJson(
++    final qn = numberValue(quality.data);
++    if (qn == null || qn == 0) {
++      throw Exception("Invalid quality");
++    }
++    final result = await _getPlayInfo(detail.roomId, qn.toString());
++    final selection = _selectPlayback(result, qn);
++    if (selection.urls.isEmpty) {
++      throw Exception("Unable to read playback urls");
++    }
++    return LivePlayUrl(
++      urls: selection.urls,
++      headers: {
++        "referer": kDefaultReferer,
++        "user-agent": kDefaultUserAgent,
++      },
++    );
++  }
++
++  Future<Map> _getPlayInfo(String roomId, String qn) async {
++    final result = await HttpClient.instance.getJson(
+       "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo",
+       queryParameters: {
+-        "room_id": detail.roomId,
++        "room_id": roomId,
+         "protocol": "0,1",
+-        "format": "0,2",
+-        "codec": "0",
++        "format": "0,1,2",
++        "codec": "0,1",
+         "platform": "web",
+-        "qn": quality.data,
++        "qn": qn,
+       },
+       header: await getHeader(),
++      timeout: const Duration(seconds: 8),
+     );
+-    var streamList = result["data"]["playurl_info"]["playurl"]["stream"];
+-    for (var streamItem in streamList) {
+-      var formatList = streamItem["format"];
+-      for (var formatItem in formatList) {
+-        var codecList = formatItem["codec"];
+-        for (var codecItem in codecList) {
+-          var urlList = codecItem["url_info"];
+-          var baseUrl = codecItem["base_url"].toString();
+-          for (var urlItem in urlList) {
+-            urls.add(
+-              "${urlItem["host"]}$baseUrl${urlItem["extra"]}",
+-            );
++    final map = result is Map
++        ? result
++        : result is String
++            ? json.decode(result)
++            : null;
++    if (map is! Map) {
++      throw Exception("Invalid play info response");
++    }
++    final code = numberValue(map["code"]);
++    if (code != null && code != 0) {
++      throw Exception("Play info request failed: $code");
++    }
++    return map;
++  }
++
++  _BiliSelection _selectPlayback(Map response, int? requestedQn) {
++    final data = mapValue(response["data"]);
++    if (data == null) {
++      throw Exception("Missing play info");
++    }
++    if (lockedKeys(data, const [
++      "is_hidden",
++      "is_locked",
++    ])) {
++      throw Exception("Room is restricted");
++    }
++    if (flagValue(data["encrypted"]) && !flagValue(data["pwd_verified"])) {
++      throw Exception("Room is restricted");
++    }
++    final liveStatus = numberValue(data["live_status"]);
++    if (liveStatus != null && liveStatus != 1) {
++      throw Exception("Room is offline");
++    }
++    final playInfo = mapValue(data["playurl_info"]);
++    if (playInfo == null) {
++      throw Exception("Play info is not available");
++    }
++    final playurl = mapValue(playInfo["playurl"]);
++    if (playurl == null) {
++      throw Exception("Play info is not available");
++    }
++    final descriptions = <int, String>{};
++    for (final item in arrayValue(playurl["g_qn_desc"]) ?? const []) {
++      final entry = mapValue(item);
++      if (entry == null) {
++        continue;
++      }
++      final qn = numberValue(entry["qn"]);
++      if (qn != null) {
++        descriptions[qn] = textValue(entry["desc"], limit: 24);
++      }
++    }
++
++    final candidates = <_BiliCandidate>[];
++    final streams = arrayValue(playurl["stream"]) ?? const [];
++    for (final streamItem in streams.take(16)) {
++      final stream = mapValue(streamItem);
++      if (stream == null) {
++        continue;
++      }
++      final protocol = stream["protocol_name"];
++      final bool hls;
++      if (protocol == "http_stream") {
++        hls = false;
++      } else if (protocol == "http_hls") {
++        hls = true;
++      } else {
++        continue;
++      }
++      final formats = arrayValue(stream["format"]) ?? const [];
++      for (final formatItem in formats.take(16)) {
++        final format = mapValue(formatItem);
++        if (format == null) {
++          continue;
++        }
++        final formatName = format["format_name"];
++        if (!hls && formatName != "flv") {
++          continue;
++        }
++        if (hls && formatName != "ts" && formatName != "fmp4") {
++          continue;
++        }
++        final codecs = arrayValue(format["codec"]) ?? const [];
++        for (final codecItem in codecs.take(16)) {
++          final codec = mapValue(codecItem);
++          if (codec == null) {
++            continue;
++          }
++          final codecRank = _videoCodecRank(codec["codec_name"]);
++          if (codecRank == null) {
++            continue;
++          }
++          if (flagValue(codec["drm"])) {
++            continue;
++          }
++          if (codec["current_qn"] == null && codec["url_info"] == null) {
++            continue;
++          }
++          final qn = numberValue(codec["current_qn"]);
++          if (qn == null || qn == 0) {
++            continue;
++          }
++          if (requestedQn != null && requestedQn != qn) {
++            continue;
++          }
++          final basePath = codec["base_url"]?.toString() ?? "";
++          if (basePath.isEmpty || !basePath.startsWith("/")) {
++            continue;
++          }
++          final lines = arrayValue(codec["url_info"]) ?? const [];
++          for (var i = 0; i < lines.length && i < 16; i++) {
++            final line = mapValue(lines[i]);
++            if (line == null) {
++              continue;
++            }
++            candidates.add(_BiliCandidate(
++              line: line,
++              basePath: basePath,
++              qn: qn,
++              index: i + 1,
++              hls: hls,
++              codecRank: codecRank,
++              order: candidates.length,
++              acceptQn: numberList(codec["accept_qn"]),
++            ));
+           }
+         }
+       }
+     }
+-    // 对链接进行排序，包含mcdn的在后
+-    urls.sort((a, b) {
+-      if (a.contains("mcdn")) {
+-        return 1;
+-      } else {
+-        return -1;
++    candidates.sort((a, b) {
++      final aHost = a.line["host"]?.toString() ?? "";
++      final bHost = b.line["host"]?.toString() ?? "";
++      final aMcdn = aHost.contains("mcdn");
++      final bMcdn = bHost.contains("mcdn");
++      if (aMcdn != bMcdn) {
++        return aMcdn ? 1 : -1;
+       }
++      if (a.hls != b.hls) {
++        return a.hls ? 1 : -1;
++      }
++      if (a.codecRank != b.codecRank) {
++        return a.codecRank.compareTo(b.codecRank);
++      }
++      return a.order.compareTo(b.order);
+     });
+-    return LivePlayUrl(
+-      urls: urls,
+-      headers: {
+-        "referer": "https://live.bilibili.com",
+-        "user-agent":
+-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36 Edg/115.0.1901.188"
+-      },
+-    );
++
++    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
++    final tiers = <int>{};
++    int? selectedQn;
++    final urls = <String>[];
++    final seen = <String>{};
++    for (final candidate in candidates) {
++      final line = candidate.line;
++      final host = line["host"]?.toString() ?? "";
++      final extra = line["extra"]?.toString() ?? "";
++      final raw = "$host${candidate.basePath}$extra";
++      final uri = parseMediaUri(
++        raw,
++        hostSuffixes: const [".bilivideo.com", ".bilivideo.cn"],
++        requireHls: candidate.hls,
++        requireFlv: !candidate.hls,
++      );
++      if (uri == null) {
++        continue;
++      }
++      int? expiresAt = queryExpiry(
++        uri,
++        numericKeys: const {"expires", "deadline"},
++        hexKeys: const {},
++      );
++      final ttl = numberValue(line["stream_ttl"]);
++      if (ttl != null && ttl != 0) {
++        final ttlExpiry = now + ttl;
++        if (expiresAt == null || ttlExpiry < expiresAt) {
++          expiresAt = ttlExpiry;
++        }
++      }
++      if (isExpired(expiresAt, now: now)) {
++        continue;
++      }
++      tiers.add(candidate.qn);
++      for (final lower in candidate.acceptQn) {
++        if (lower > 0 && lower < candidate.qn) {
++          tiers.add(lower);
++        }
++      }
++      if ((selectedQn ??= candidate.qn) == candidate.qn &&
++          urls.length < 16 &&
++          seen.add(uri.toString())) {
++        urls.add(uri.toString());
++      }
++    }
++    if (selectedQn == null) {
++      throw Exception("No available playback urls");
++    }
++    tiers.remove(selectedQn);
++    final ids = <int>[selectedQn];
++    final lower = tiers.toList()..sort((a, b) => b.compareTo(a));
++    ids.addAll(lower.take(31));
++    final qualities = ids
++        .map((id) => LivePlayQuality(
++              quality: descriptions[id] ?? "Quality $id",
++              data: id,
++            ))
++        .toList();
++    return _BiliSelection(qualities: qualities, urls: urls);
++  }
++
++  int? _videoCodecRank(dynamic name) {
++    final text = name?.toString().toLowerCase();
++    if (text == "h264" || text == "avc" || text == "avc1") {
++      return 0;
++    }
++    if (text == "hevc" || text == "h265" || text == "hvc1" || text == "hev1") {
++      return 1;
++    }
++    return null;
++  }
++
++  List<int> numberList(dynamic value) {
++    final list = arrayValue(value);
++    if (list == null) {
++      return const [];
++    }
++    return list.map(numberValue).whereType<int>().toList();
+   }
+ 
+   @override
+@@ -728,3 +917,32 @@ class BiliBiliSite implements LiveSite {
+     return accessId;
+   }
+ }
++
++class _BiliCandidate {
++  final Map line;
++  final String basePath;
++  final int qn;
++  final int index;
++  final bool hls;
++  final int codecRank;
++  final int order;
++  final List<int> acceptQn;
++
++  _BiliCandidate({
++    required this.line,
++    required this.basePath,
++    required this.qn,
++    required this.index,
++    required this.hls,
++    required this.codecRank,
++    required this.order,
++    required this.acceptQn,
++  });
++}
++
++class _BiliSelection {
++  final List<LivePlayQuality> qualities;
++  final List<String> urls;
++
++  _BiliSelection({required this.qualities, required this.urls});
++}
+diff --git a/simple_live_core/lib/src/common/http_client.dart b/simple_live_core/lib/src/common/http_client.dart
+index 2cf15d2..eccce96 100644
+--- a/simple_live_core/lib/src/common/http_client.dart
++++ b/simple_live_core/lib/src/common/http_client.dart
+@@ -108,6 +108,7 @@ class HttpClient {
+   /// * [queryParameters] 请求参数
+   /// * [data] 内容
+   /// * [cancel] 任务取消Token
++  /// * [timeout] 覆盖默认超时时间
+   Future<dynamic> postJson(
+     String url, {
+     Map<String, dynamic>? queryParameters,
+@@ -115,12 +116,13 @@ class HttpClient {
+     Map<String, dynamic>? header,
+     bool formUrlEncoded = false,
+     CancelToken? cancel,
++    Duration? timeout,
+   }) async {
+     try {
+       queryParameters ??= {};
+       header ??= {};
+       data ??= {};
+-      var result = await dio.post(
++      var request = dio.post(
+         url,
+         queryParameters: queryParameters,
+         data: data,
+@@ -132,7 +134,11 @@ class HttpClient {
+         ),
+         cancelToken: cancel,
+       );
++      var result =
++          timeout == null ? await request : await request.timeout(timeout);
+       return result.data;
++    } on TimeoutException {
++      throw CoreError("请求超时");
+     } catch (e) {
+       if (e is DioException && e.type == DioExceptionType.badResponse) {
+         throw CoreError(e.message ?? "",
+diff --git a/simple_live_core/lib/src/common/playback_utils.dart b/simple_live_core/lib/src/common/playback_utils.dart
+new file mode 100644
+index 0000000..428a4a0
+--- /dev/null
++++ b/simple_live_core/lib/src/common/playback_utils.dart
+@@ -0,0 +1,269 @@
++import 'dart:convert';
++import 'dart:math';
++
++import 'package:crypto/crypto.dart';
++
++/// Returns true for JSON bool true or a non-zero number.
++bool flagValue(dynamic value) {
++  if (value == null) {
++    return false;
++  }
++  if (value is bool) {
++    return value;
++  }
++  if (value is num) {
++    return value != 0;
++  }
++  if (value is String) {
++    final text = value.trim().toLowerCase();
++    if (text == "true") {
++      return true;
++    }
++    if (text == "false" || text.isEmpty) {
++      return false;
++    }
++    final parsed = num.tryParse(text);
++    return parsed != null && parsed != 0;
++  }
++  return false;
++}
++
++/// Parses a non-negative integer from JSON values used by playback APIs.
++int? numberValue(dynamic value) {
++  if (value == null) {
++    return null;
++  }
++  if (value is int) {
++    return value >= 0 ? value : null;
++  }
++  if (value is double) {
++    if (!value.isFinite || value.fract() != 0) {
++      return null;
++    }
++    final result = value.toInt();
++    return result >= 0 ? result : null;
++  }
++  if (value is String) {
++    final result = int.tryParse(value.trim());
++    return result != null && result >= 0 ? result : null;
++  }
++  return null;
++}
++
++Map<dynamic, dynamic>? mapValue(dynamic value) {
++  return value is Map ? value : null;
++}
++
++List<dynamic>? arrayValue(dynamic value) {
++  return value is List ? value : null;
++}
++
++String textValue(dynamic value, {int limit = 64}) {
++  if (value == null) {
++    return "";
++  }
++  var text = value.toString().replaceAll(RegExp(r"[\x00-\x1f\x7f]"), "");
++  text = text.trim();
++  if (text.length > limit) {
++    text = text.substring(0, limit);
++  }
++  return text;
++}
++
++bool lockedKeys(dynamic value, List<String> keys) {
++  final map = mapValue(value);
++  if (map == null) {
++    return false;
++  }
++  for (final key in keys) {
++    final item = map[key];
++    if (item == null || item == false) {
++      continue;
++    }
++    if (item is String) {
++      final text = item.trim();
++      if (text.isEmpty ||
++          text.toLowerCase() == "false" ||
++          text == "0") {
++        continue;
++      }
++      return true;
++    }
++    if (numberValue(item) == 0) {
++      continue;
++    }
++    return true;
++  }
++  return false;
++}
++
++const Set<String> playLockedKeys = {
++  "drm",
++  "drm_type",
++  "is_drm",
++  "encrypted",
++  "is_encrypted",
++  "need_sign",
++  "is_paid",
++  "diamondFan",
++};
++
++const Set<String> roomLockedKeys = {
++  "is_password",
++  "ban_display",
++  "need_login",
++  "ticket_required",
++  "is_paid",
++  "drm",
++  "login_required",
++  "is_secret",
++  "mosaic_status",
++  "enableEncryption",
++};
++
++/// Validates a media endpoint and optionally upgrades HTTP to the same HTTPS host.
++Uri? parseMediaUri(
++  String raw, {
++  required List<String> hostSuffixes,
++  bool upgradeHttp = false,
++  bool allowFlv = true,
++  bool allowHls = true,
++  bool requireHls = false,
++  bool requireFlv = false,
++  int maxLength = 8192,
++}) {
++  if (raw.isEmpty ||
++      raw.length > maxLength ||
++      raw.contains('\\') ||
++      raw.contains(RegExp(r"[\s\x00-\x1f\x7f]"))) {
++    return null;
++  }
++  var value = raw;
++  if (upgradeHttp && value.startsWith("http://")) {
++    value = "https://${value.substring(7)}";
++  }
++  final uri = Uri.tryParse(value);
++  if (uri == null ||
++      uri.scheme != "https" ||
++      uri.hasPort ||
++      uri.userInfo.isNotEmpty ||
++      uri.hasFragment) {
++    return null;
++  }
++  final host = uri.host.toLowerCase();
++  if (host.isEmpty ||
++      host.split(".").any((part) => part.isEmpty) ||
++      !hostSuffixes.any((suffix) => host.endsWith(suffix))) {
++    return null;
++  }
++  final path = uri.path;
++  final hls = path.endsWith(".m3u8");
++  final flv = path.endsWith(".flv");
++  if (requireHls && !hls) {
++    return null;
++  }
++  if (requireFlv && !flv) {
++    return null;
++  }
++  if (!allowHls && hls) {
++    return null;
++  }
++  if (!allowFlv && flv) {
++    return null;
++  }
++  if (!hls && !flv) {
++    return null;
++  }
++  return uri;
++}
++
++int? _minExpiry(int? current, int? value) {
++  if (value == null) {
++    return current;
++  }
++  if (current == null || value < current) {
++    return value;
++  }
++  return current;
++}
++
++int? queryExpiry(
++  Uri uri, {
++  Set<String> numericKeys = const {"expires", "expire", "expire_time", "deadline"},
++  Set<String> hexKeys = const {"wsTime", "txTime"},
++}) {
++  int? result;
++  uri.queryParametersAll.forEach((key, values) {
++    for (final value in values) {
++      if (numericKeys.contains(key)) {
++        final parsed = int.tryParse(value);
++        if (parsed != null) {
++          result = _minExpiry(result, parsed);
++        }
++      } else if (hexKeys.contains(key)) {
++        final parsed = int.tryParse(value, radix: 16);
++        if (parsed != null) {
++          result = _minExpiry(result, parsed);
++        }
++      }
++    }
++  });
++  return result;
++}
++
++bool isExpired(int? expiresAt, {int? now}) {
++  if (expiresAt == null) {
++    return false;
++  }
++  final current = now ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
++  return expiresAt <= current;
++}
++
++String randomHex(int length) {
++  final random = Random.secure();
++  final buffer = StringBuffer();
++  for (var i = 0; i < length; i++) {
++    buffer.write(random.nextInt(16).toRadixString(16));
++  }
++  return buffer.toString();
++}
++
++String md5Hex(String value) {
++  return md5.convert(utf8.encode(value)).toString();
++}
++
++String safeDecodeQueryComponent(String value) {
++  try {
++    return Uri.decodeComponent(value);
++  } catch (_) {
++    return "";
++  }
++}
++
++Map<String, String> parseRawQuery(String query) {
++  final result = <String, String>{};
++  if (query.isEmpty) {
++    return result;
++  }
++  for (final part in query.split("&")) {
++    if (part.isEmpty) {
++      continue;
++    }
++    final index = part.indexOf("=");
++    final key = index == -1 ? part : part.substring(0, index);
++    final value = index == -1 ? "" : part.substring(index + 1);
++    final decodedKey = safeDecodeQueryComponent(key);
++    if (decodedKey.isEmpty || result.containsKey(decodedKey)) {
++      continue;
++    }
++    result[decodedKey] = safeDecodeQueryComponent(value);
++  }
++  return result;
++}
++
++String encodeQueryPairs(List<MapEntry<String, String>> pairs) {
++  return pairs
++      .map((entry) =>
++          "${Uri.encodeQueryComponent(entry.key)}=${Uri.encodeQueryComponent(entry.value)}")
++      .join("&");
++}
+diff --git a/simple_live_core/lib/src/douyin_site.dart b/simple_live_core/lib/src/douyin_site.dart
+index 202c524..0d76251 100644
+--- a/simple_live_core/lib/src/douyin_site.dart
++++ b/simple_live_core/lib/src/douyin_site.dart
+@@ -4,6 +4,7 @@ import 'dart:math';
+ import 'package:simple_live_core/simple_live_core.dart';
+ import 'package:simple_live_core/src/common/convert_helper.dart';
+ import 'package:simple_live_core/src/common/http_client.dart';
++import 'package:simple_live_core/src/common/playback_utils.dart';
+ import 'package:simple_live_core/src/scripts/douyin_sign.dart';
+ 
+ class DouyinSite implements LiveSite {
+@@ -347,7 +348,7 @@ class DouyinSite implements LiveSite {
+         userId: userUniqueId,
+         cookie: headers["cookie"],
+       ),
+-      data: room["stream_url"],
++      data: room["stream_url"] ?? room["web_stream_url"],
+     );
+   }
+ 
+@@ -409,7 +410,9 @@ class DouyinSite implements LiveSite {
+         userId: userUniqueId,
+         cookie: headers["cookie"],
+       ),
+-      data: roomStatus ? roomData["stream_url"] : {},
++      data: roomStatus
++          ? (roomData["stream_url"] ?? roomData["web_stream_url"])
++          : {},
+     );
+   }
+ 
+@@ -453,7 +456,9 @@ class DouyinSite implements LiveSite {
+         userId: userUniqueId,
+         cookie: headers["cookie"],
+       ),
+-      data: roomStatus ? room["stream_url"] : {},
++      data: roomStatus
++          ? (room["stream_url"] ?? room["web_stream_url"])
++          : {},
+     );
+   }
+ 
+@@ -518,7 +523,187 @@ class DouyinSite implements LiveSite {
+         .replaceAll(r"\\", r"\")
+         .replaceAll(']\\n', "");
+     var renderDataJson = json.decode(str);
+-    return renderDataJson["state"];
++    final state = renderDataJson["state"];
++    if (state is Map) {
++      try {
++        final roomStore = mapValue(state["roomStore"]);
++        final roomInfo =
++            roomStore == null ? null : mapValue(roomStore["roomInfo"]);
++        final room = roomInfo == null ? null : mapValue(roomInfo["room"]);
++        final streamUrl = room == null ? null : mapValue(room["stream_url"]);
++        final core = streamUrl == null
++            ? null
++            : mapValue(streamUrl["live_core_sdk_data"]);
++        final pull = core == null ? null : mapValue(core["pull_data"]);
++        final streamData = pull == null ? null : pull["stream_data"];
++        if (pull != null && streamData is String && streamData.startsWith('$')) {
++          final resolved = _resolvePaceText(result, streamData);
++          if (resolved != null) {
++            pull["stream_data"] = resolved;
++          }
++        }
++      } catch (_) {
++        // Keep the original state when the reference cannot be resolved.
++      }
++    }
++    return state;
++  }
++
++  String? _resolvePaceText(String doc, String reference) {
++    if (!reference.startsWith('$')) {
++      return null;
++    }
++    final id = reference.substring(1);
++    if (id.isEmpty ||
++        id.length > 8 ||
++        !RegExp(r"^[0-9a-fA-F]+$").hasMatch(id)) {
++      return null;
++    }
++    final marker = "self.__pace_f.push([1,";
++    final chunks = <List<int>>[];
++    var offset = 0;
++    var frames = 0;
++    while (offset < doc.length && frames < 128) {
++      final index = doc.indexOf(marker, offset);
++      if (index == -1) {
++        break;
++      }
++      offset = index + marker.length;
++      var pos = offset;
++      while (pos < doc.length && doc.codeUnitAt(pos) <= 0x20) {
++        pos++;
++      }
++      if (pos >= doc.length || doc.codeUnitAt(pos) != 0x22) {
++        continue;
++      }
++      final quoteStart = pos;
++      pos++;
++      var escaped = false;
++      var quoteEnd = -1;
++      while (pos < doc.length) {
++        final ch = doc.codeUnitAt(pos);
++        if (escaped) {
++          escaped = false;
++        } else if (ch == 0x5C) {
++          escaped = true;
++        } else if (ch == 0x22) {
++          quoteEnd = pos;
++          break;
++        }
++        pos++;
++      }
++      if (quoteEnd == -1) {
++        continue;
++      }
++      String part;
++      try {
++        final decoded = json.decode(doc.substring(quoteStart, quoteEnd + 1));
++        if (decoded is! String) {
++          continue;
++        }
++        part = decoded;
++      } catch (_) {
++        continue;
++      }
++      var tail = quoteEnd + 1;
++      while (tail < doc.length && doc.codeUnitAt(tail) <= 0x20) {
++        tail++;
++      }
++      if (tail >= doc.length || doc.codeUnitAt(tail) != 0x5D) {
++        continue;
++      }
++      tail++;
++      while (tail < doc.length && doc.codeUnitAt(tail) <= 0x20) {
++        tail++;
++      }
++      if (tail >= doc.length || doc.codeUnitAt(tail) != 0x29) {
++        continue;
++      }
++      chunks.add(utf8.encode(part));
++      frames++;
++    }
++
++    var pending = <int>[];
++    for (final part in chunks) {
++      pending.addAll(part);
++      var cursor = 0;
++      while (cursor < pending.length) {
++        var n = 0;
++        while (n < 9 &&
++            cursor + n < pending.length &&
++            _isHexByte(pending[cursor + n])) {
++          n++;
++        }
++        if (n >= 1 &&
++            n <= 8 &&
++            cursor + n + 1 < pending.length &&
++            pending[cursor + n] == 0x3A &&
++            pending[cursor + n + 1] == 0x54) {
++          var lengthEnd = cursor + n + 2;
++          while (lengthEnd < pending.length &&
++              lengthEnd - (cursor + n + 2) < 8 &&
++              _isHexByte(pending[lengthEnd])) {
++            lengthEnd++;
++          }
++          if (lengthEnd < pending.length && pending[lengthEnd] == 0x2C) {
++            final lenText = String.fromCharCodes(
++              pending.sublist(cursor + n + 2, lengthEnd),
++            );
++            final size = int.tryParse(lenText, radix: 16);
++            if (size == null ||
++                lenText.isEmpty ||
++                lenText.length > 8) {
++              return null;
++            }
++            final bodyStart = lengthEnd + 1;
++            if (pending.length - bodyStart < size) {
++              break;
++            }
++            final selected = String.fromCharCodes(
++                  pending.sublist(cursor, cursor + n),
++                ) ==
++                id;
++            if (selected) {
++              if (size < 1 || size > 512 * 1024) {
++                return null;
++              }
++              try {
++                return utf8.decode(
++                  pending.sublist(bodyStart, bodyStart + size),
++                );
++              } catch (_) {
++                return null;
++              }
++            }
++            cursor = bodyStart + size;
++            continue;
++          }
++        }
++        var newline = -1;
++        for (var i = cursor; i < pending.length; i++) {
++          if (pending[i] == 0x0A) {
++            newline = i;
++            break;
++          }
++        }
++        if (newline == -1) {
++          pending = pending.sublist(cursor);
++          cursor = 0;
++          break;
++        }
++        cursor = newline + 1;
++      }
++      if (cursor > 0 && cursor <= pending.length) {
++        pending = pending.sublist(cursor);
++      }
++    }
++    return null;
++  }
++
++  bool _isHexByte(int value) {
++    return (value >= 0x30 && value <= 0x39) ||
++        (value >= 0x41 && value <= 0x46) ||
++        (value >= 0x61 && value <= 0x66);
+   }
+ 
+   /// 通过webRid获取直播间Web信息
+@@ -585,102 +770,500 @@ class DouyinSite implements LiveSite {
+   Future<List<LivePlayQuality>> getPlayQualites({
+     required LiveRoomDetail detail,
+   }) async {
+-    List<LivePlayQuality> qualities = [];
+-
+-    try {
+-      var liveCoreData = detail.data["live_core_sdk_data"];
++    final data = mapValue(detail.data);
++    if (data == null) {
++      return [];
++    }
++    final tracks = _parseDouyinTracks(data);
++    return tracks
++        .map((track) => LivePlayQuality(
++              quality: track.label,
++              sort: track.sort,
++              data: track.id,
++            ))
++        .toList();
++  }
+ 
+-      if (liveCoreData == null) {
+-        return qualities;
++  @override
++  Future<LivePlayUrl> getPlayUrls({
++    required LiveRoomDetail detail,
++    required LivePlayQuality quality,
++  }) async {
++    final data = mapValue(detail.data);
++    if (data == null) {
++      throw Exception("Missing Douyin stream data");
++    }
++    final id = quality.data.toString();
++    final tracks = _parseDouyinTracks(data);
++    _DouyinTrack? track;
++    for (final item in tracks) {
++      if (item.id == id) {
++        track = item;
++        break;
+       }
++    }
++    if (track == null || track.urls.isEmpty) {
++      throw Exception("Douyin quality is not available");
++    }
++    return LivePlayUrl(
++      urls: List<String>.from(track.urls),
++      headers: {
++        "user-agent": kDefaultUserAgent,
++        "referer": "https://live.douyin.com/",
++      },
++    );
++  }
++
++  List<_DouyinTrack> _parseDouyinTracks(Map info) {
++    final root = _douyinStreamRoot(info);
++    _checkDouyinAccess(root);
++    final core = mapValue(root["live_core_sdk_data"]);
++    final pull = core == null ? null : mapValue(core["pull_data"]);
++    if (pull != null && pull["stream_data"] != null) {
++      return _parseDouyinSdk(root, pull);
++    }
++    return _parseDouyinDirect(root);
++  }
+ 
+-      var pullData = liveCoreData["pull_data"];
++  Map _douyinStreamRoot(Map info) {
++    final room = mapValue(info["room"]);
++    final roomStream = room == null ? null : mapValue(room["stream_url"]);
++    if (roomStream != null) {
++      return roomStream;
++    }
++    if (info["flv_pull_url"] is Map || info["hls_pull_url_map"] is Map) {
++      return info;
++    }
++    final web = mapValue(info["web_stream_url"]);
++    if (web != null) {
++      return web;
++    }
++    return info;
++  }
+ 
+-      if (pullData == null) {
+-        return qualities;
++  void _checkDouyinAccess(dynamic scope) {
++    final map = mapValue(scope);
++    if (map == null) {
++      return;
++    }
++    if (map["verify_center_decision_conf"] != null) {
++      throw Exception("Douyin requires verification");
++    }
++    if (lockedKeys(map, const [
++      "mosaic_status",
++      "is_paid",
++      "login_required",
++      "is_secret",
++      "need_sign",
++      "drm",
++      "is_drm",
++      "drm_type",
++      "encrypted",
++      "is_encrypted",
++      "enableEncryption",
++    ])) {
++      throw Exception("Douyin room is restricted");
++    }
++    final paid = mapValue(map["paid_live_data"]);
++    if (paid != null) {
++      final paidType = numberValue(paid["paid_type"]);
++      if (paidType != null && paidType != 0) {
++        throw Exception("Douyin room is paid");
+       }
++    }
++  }
+ 
+-      var options = pullData["options"];
+-
+-      var qulityList = options?["qualities"];
++  List<_DouyinTrack> _parseDouyinSdk(Map root, Map pull) {
++    final raw = pull["stream_data"];
++    dynamic config;
++    if (raw is String) {
++      if (!raw.trimLeft().startsWith("{")) {
++        throw Exception("Douyin stream data is restricted");
++      }
++      config = json.decode(raw);
++    } else {
++      config = raw;
++    }
++    final configMap = mapValue(config);
++    if (configMap == null) {
++      throw Exception("Invalid Douyin stream data");
++    }
++    _checkDouyinAccess(config);
++    _checkDouyinAccess(pull["options"]);
++    _checkDouyinAccess(configMap["data"]);
++    final data = mapValue(configMap["data"]);
++    if (data == null) {
++      throw Exception("Douyin stream data is restricted");
++    }
++    final options = mapValue(pull["options"]);
++    final rawEntries =
++        (options == null ? null : arrayValue(options["qualities"])) ?? const [];
++    final entries = <_DouyinQualityEntry>[];
++    for (var i = 0; i < rawEntries.length && i < 32; i++) {
++      final entry = mapValue(rawEntries[i]);
++      if (entry != null) {
++        entries.add(_DouyinQualityEntry(
++          map: entry,
++          level: numberValue(entry["level"]) ?? 0,
++          order: i,
++        ));
++      }
++    }
++    entries.sort((a, b) {
++      final byLevel = b.level.compareTo(a.level);
++      return byLevel != 0 ? byLevel : a.order.compareTo(b.order);
++    });
+ 
+-      var streamData = pullData["stream_data"]?.toString() ?? "";
++    final found = <_DouyinTrack>[];
++    final seenIds = <String>{};
++    var order = 0;
++    for (final entryItem in entries) {
++      final entry = entryItem.map;
++      try {
++        _checkDouyinAccess(entry);
++      } catch (_) {
++        continue;
++      }
++      final disabled = numberValue(entry["disable"]);
++      if (entry["disable"] == true ||
++          (disabled != null && disabled != 0)) {
++        continue;
++      }
++      final id = entry["sdk_key"]?.toString() ?? "";
++      if (id.isEmpty ||
++          id.length > 64 ||
++          !RegExp(r"^[A-Za-z0-9_-]+$").hasMatch(id)) {
++        throw Exception("Invalid Douyin quality key");
++      }
++      if (!seenIds.add(id)) {
++        continue;
++      }
++      var label = textValue(entry["name"], limit: 32);
++      final group = mapValue(data[id]);
++      if (group == null) {
++        continue;
++      }
++      try {
++        _checkDouyinAccess(group);
++      } catch (_) {
++        continue;
++      }
++      final lines = _douyinSdkLines(group);
++      if (lines == null || lines.urls.isEmpty) {
++        continue;
++      }
++      if (label.isEmpty) {
++        label = id;
++      }
++      found.add(_DouyinTrack(
++        id: id,
++        label: label,
++        sort: entryItem.level,
++        urls: lines.urls,
++        hlsRank: lines.hlsRank,
++        codecRank: lines.codecRank,
++        order: order++,
++      ));
++    }
++    found.sort(_compareDouyinTracks);
++    return found;
++  }
+ 
+-      if (!streamData.startsWith('{')) {
+-        var flvList = (detail.data["flv_pull_url"] as Map).values
+-            .cast<String>()
+-            .toList();
+-        var hlsList = (detail.data["hls_pull_url_map"] as Map).values
+-            .cast<String>()
+-            .toList();
+-        for (var quality in qulityList) {
+-          int level = quality["level"];
+-          List<String> urls = [];
+-          var flvIndex = flvList.length - level;
+-          if (flvIndex >= 0 && flvIndex < flvList.length) {
+-            urls.add(flvList[flvIndex]);
+-          }
+-          var hlsIndex = hlsList.length - level;
+-          if (hlsIndex >= 0 && hlsIndex < hlsList.length) {
+-            urls.add(hlsList[hlsIndex]);
+-          }
+-          var qualityItem = LivePlayQuality(
+-            quality: quality["name"],
+-            sort: level,
+-            data: urls,
+-          );
+-          if (urls.isNotEmpty) {
+-            qualities.add(qualityItem);
+-          }
++  _DouyinLines? _douyinSdkLines(Map group) {
++    final candidates = <_DouyinCandidate>[];
++    var order = 0;
++    for (final lineValue in [group["main"], group["backup"]]) {
++      final line = mapValue(lineValue);
++      if (line == null) {
++        continue;
++      }
++      try {
++        _checkDouyinAccess(line);
++      } catch (_) {
++        continue;
++      }
++      final codec = _douyinDeclaredCodec(line);
++      if (!codec.valid || codec.rank == null) {
++        continue;
++      }
++      for (final field in const [
++        "flv",
++        "hls",
++        "m3u8",
++        "hls_url",
++        "m3u8_url",
++      ]) {
++        final address = line[field];
++        if (address is String && address.isNotEmpty) {
++          candidates.add(_DouyinCandidate(
++            address: address,
++            hls: field != "flv",
++            codecRank: codec.rank!,
++            order: order++,
++          ));
+         }
+-      } else {
+-        var qualityData = json.decode(streamData)["data"] as Map;
+-
+-        for (var quality in qulityList) {
+-          List<String> urls = [];
+-
+-          var flvUrl = qualityData[quality["sdk_key"]]?["main"]?["flv"]
+-              ?.toString();
+-
+-          if (flvUrl != null && flvUrl.isNotEmpty) {
+-            urls.add(flvUrl);
+-          }
+-          var hlsUrl = qualityData[quality["sdk_key"]]?["main"]?["hls"]
+-              ?.toString();
++      }
++    }
++    candidates.sort((a, b) {
++      if (a.hls != b.hls) {
++        return a.hls ? 1 : -1;
++      }
++      if (a.codecRank != b.codecRank) {
++        return a.codecRank.compareTo(b.codecRank);
++      }
++      return a.order.compareTo(b.order);
++    });
++    final urls = <String>[];
++    final keys = <String>{};
++    int? hlsRank;
++    int? codecRank;
++    for (final candidate in candidates) {
++      final uri = _douyinSource(candidate.address);
++      if (uri == null) {
++        continue;
++      }
++      final actualHls = uri.path.endsWith(".m3u8");
++      if (actualHls != candidate.hls) {
++        continue;
++      }
++      final key = candidate.address
++          .replaceFirst(RegExp(r"^https?://"), "")
++          .replaceFirst(RegExp(r"^http://"), "");
++      if (!keys.add(key)) {
++        continue;
++      }
++      hlsRank ??= candidate.hls ? 1 : 0;
++      codecRank ??= candidate.codecRank;
++      urls.add(uri.toString());
++    }
++    if (urls.isEmpty) {
++      return null;
++    }
++    return _DouyinLines(
++      urls: urls,
++      hlsRank: hlsRank ?? 0,
++      codecRank: codecRank ?? 0,
++    );
++  }
+ 
+-          if (hlsUrl != null && hlsUrl.isNotEmpty) {
+-            urls.add(hlsUrl);
+-          }
++  _DouyinCodecResult _douyinDeclaredCodec(Map line) {
++    Map? params;
++    final rawParams = line["sdk_params"];
++    if (rawParams is String && rawParams.isNotEmpty) {
++      try {
++        params = mapValue(json.decode(rawParams));
++      } catch (_) {
++        return _DouyinCodecResult(valid: false);
++      }
++    } else {
++      params = mapValue(rawParams);
++    }
++    if (params != null) {
++      try {
++        _checkDouyinAccess(params);
++      } catch (_) {
++        return _DouyinCodecResult(valid: false);
++      }
++    }
++    int? rank;
++    for (final scope in [params, line]) {
++      if (scope == null) {
++        continue;
++      }
++      for (final key in const ["VCodec", "v_codec", "video_codec"]) {
++        if (!scope.containsKey(key) || scope[key] == null) {
++          continue;
++        }
++        final value = scope[key]?.toString().toLowerCase();
++        int? current;
++        if (value == "h264" || value == "avc" || value == "avc1") {
++          current = 0;
++        } else if (value == "hevc" ||
++            value == "h265" ||
++            value == "hvc1" ||
++            value == "hev1") {
++          current = 1;
++        }
++        if (current == null) {
++          return _DouyinCodecResult(valid: false);
++        }
++        if (rank != null && rank != current) {
++          return _DouyinCodecResult(valid: false);
++        }
++        rank = current;
++      }
++    }
++    return _DouyinCodecResult(valid: true, rank: rank);
++  }
+ 
+-          var qualityItem = LivePlayQuality(
+-            quality: quality["name"],
+-            sort: quality["level"],
+-            data: urls,
+-          );
+-          if (urls.isNotEmpty) {
+-            qualities.add(qualityItem);
++  List<_DouyinTrack> _parseDouyinDirect(Map root) {
++    final flv = mapValue(root["flv_pull_url"]);
++    final hls = mapValue(root["hls_pull_url_map"]);
++    if (flv == null && hls == null) {
++      throw Exception("Douyin playback data is restricted");
++    }
++    _checkDouyinAccess(flv);
++    _checkDouyinAccess(hls);
++    final rootCodec = _douyinDeclaredCodec(root);
++    if (!rootCodec.valid) {
++      throw Exception("Unsupported Douyin codec");
++    }
++    final definitions = _douyinDirectDefinitions(root);
++    const levels = [
++      ["origin", "ORIGIN", "原画"],
++      ["uhd", "FULL_HD1", "蓝光"],
++      ["hd", "HD1", "超清"],
++      ["sd", "SD2", "高清"],
++      ["ld", "SD1", "标清"],
++    ];
++    final found = <_DouyinTrack>[];
++    var order = 0;
++    for (var i = 0; i < levels.length; i++) {
++      final level = levels[i];
++      final id = level[0];
++      final key = level[1];
++      var label = level[2];
++      var codecRank = rootCodec.rank;
++      if (definitions != null) {
++        Map? definition;
++        for (final item in definitions.take(32)) {
++          final entry = mapValue(item);
++          if (entry != null && entry["sdk_key"] == id) {
++            definition = entry;
++            break;
+           }
+         }
++        if (definition == null) {
++          continue;
++        }
++        final disabled = numberValue(definition["disable"]);
++        if (definition["disable"] == true ||
++            (disabled != null && disabled != 0)) {
++          continue;
++        }
++        final entryCodec = _douyinDeclaredCodec(definition);
++        if (!entryCodec.valid) {
++          continue;
++        }
++        if (rootCodec.rank != null &&
++            entryCodec.rank != null &&
++            rootCodec.rank != entryCodec.rank) {
++          continue;
++        }
++        codecRank ??= entryCodec.rank;
++        final title = textValue(definition["name"], limit: 32);
++        if (title.isNotEmpty) {
++          label = title;
++        }
+       }
+-    } catch (e, stackTrace) {
+-      CoreLog.error(e);
+-      CoreLog.error(stackTrace);
++      final urls = <String>[];
++      final keys = <String>{};
++      for (final pair in [
++        [flv, false],
++        [hls, true],
++      ]) {
++        final map = pair[0] as Map?;
++        final expectedHls = pair[1] as bool;
++        if (map == null) {
++          continue;
++        }
++        final address = map[key];
++        if (address is! String || address.isEmpty) {
++          continue;
++        }
++        final uri = _douyinSource(address);
++        if (uri == null) {
++          continue;
++        }
++        if (uri.path.endsWith(".m3u8") != expectedHls) {
++          continue;
++        }
++        final dedupeKey = address.replaceFirst(RegExp(r"^https?://"), "");
++        if (keys.add(dedupeKey)) {
++          urls.add(uri.toString());
++        }
++      }
++      if (urls.isEmpty) {
++        continue;
++      }
++      final firstHls = urls.first.endsWith(".m3u8");
++      found.add(_DouyinTrack(
++        id: id,
++        label: label,
++        sort: levels.length - i,
++        urls: urls,
++        hlsRank: firstHls ? 1 : 0,
++        codecRank: codecRank ?? 0,
++        order: order++,
++      ));
+     }
+-    // var qualityData = json.decode(
+-    //     detail.data["live_core_sdk_data"]["pull_data"]["stream_data"])["data"];
++    if (found.isEmpty) {
++      throw Exception("No available Douyin playback urls");
++    }
++    found.sort((a, b) {
++      final byHls = a.hlsRank.compareTo(b.hlsRank);
++      return byHls != 0 ? byHls : a.order.compareTo(b.order);
++    });
++    return found;
++  }
+ 
+-    qualities.sort((a, b) => b.sort.compareTo(a.sort));
+-    _logDebug("获取到的画质列表: ${qualities.map((q) => q.quality).toList()}");
+-    return qualities;
++  List? _douyinDirectDefinitions(Map root) {
++    final core = mapValue(root["live_core_sdk_data"]);
++    final pull = core == null ? null : mapValue(core["pull_data"]);
++    final options = pull == null ? null : mapValue(pull["options"]);
++    return options == null ? null : arrayValue(options["qualities"]);
+   }
+ 
+-  @override
+-  Future<LivePlayUrl> getPlayUrls({
+-    required LiveRoomDetail detail,
+-    required LivePlayQuality quality,
+-  }) async {
+-    // 返回列表的副本，防止外部 clear() 影响原始数据
+-    return LivePlayUrl(urls: List<String>.from(quality.data));
++  int _compareDouyinTracks(_DouyinTrack a, _DouyinTrack b) {
++    final byHls = a.hlsRank.compareTo(b.hlsRank);
++    if (byHls != 0) {
++      return byHls;
++    }
++    final byCodec = a.codecRank.compareTo(b.codecRank);
++    if (byCodec != 0) {
++      return byCodec;
++    }
++    return a.order.compareTo(b.order);
++  }
++
++  Uri? _douyinSource(String raw) {
++    if (raw.isEmpty ||
++        raw.length > 8192 ||
++        raw.contains('\\') ||
++        raw.contains(RegExp(r"[\s\x00-\x1f\x7f]"))) {
++      return null;
++    }
++    var value = raw;
++    if (value.startsWith("http://")) {
++      value = "https://${value.substring(7)}";
++    }
++    if (!value.startsWith("https://")) {
++      return null;
++    }
++    final uri = Uri.tryParse(value);
++    if (uri == null ||
++        uri.scheme != "https" ||
++        uri.hasPort ||
++        uri.userInfo.isNotEmpty ||
++        uri.hasFragment) {
++      return null;
++    }
++    final host = uri.host.toLowerCase();
++    if (host.isEmpty ||
++        host.split(".").any((part) => part.isEmpty) ||
++        (!host.endsWith(".douyincdn.com") &&
++            !host.endsWith(".douyinliving.com"))) {
++      return null;
++    }
++    final path = uri.path;
++    if (!path.endsWith(".flv") && !path.endsWith(".m3u8")) {
++      return null;
++    }
++    final expiresAt = queryExpiry(uri);
++    if (isExpired(expiresAt)) {
++      return null;
++    }
++    return uri;
+   }
+ 
+   @override
+@@ -838,3 +1421,68 @@ class DouyinSite implements LiveSite {
+         Random().nextInt(1000000000);
+   }
+ }
++
++class _DouyinTrack {
++  final String id;
++  final String label;
++  final int sort;
++  final List<String> urls;
++  final int hlsRank;
++  final int codecRank;
++  final int order;
++
++  _DouyinTrack({
++    required this.id,
++    required this.label,
++    required this.sort,
++    required this.urls,
++    required this.hlsRank,
++    required this.codecRank,
++    required this.order,
++  });
++}
++
++class _DouyinQualityEntry {
++  final Map map;
++  final int level;
++  final int order;
++
++  _DouyinQualityEntry({
++    required this.map,
++    required this.level,
++    required this.order,
++  });
++}
++
++class _DouyinCandidate {
++  final String address;
++  final bool hls;
++  final int codecRank;
++  final int order;
++
++  _DouyinCandidate({
++    required this.address,
++    required this.hls,
++    required this.codecRank,
++    required this.order,
++  });
++}
++
++class _DouyinLines {
++  final List<String> urls;
++  final int hlsRank;
++  final int codecRank;
++
++  _DouyinLines({
++    required this.urls,
++    required this.hlsRank,
++    required this.codecRank,
++  });
++}
++
++class _DouyinCodecResult {
++  final bool valid;
++  final int? rank;
++
++  _DouyinCodecResult({required this.valid, this.rank});
++}
+diff --git a/simple_live_core/lib/src/douyu_site.dart b/simple_live_core/lib/src/douyu_site.dart
+index 72f7b04..9115f89 100644
+--- a/simple_live_core/lib/src/douyu_site.dart
++++ b/simple_live_core/lib/src/douyu_site.dart
+@@ -3,6 +3,7 @@ import 'dart:convert';
+ import 'dart:math';
+ 
+ import 'package:simple_live_core/src/common/http_client.dart';
++import 'package:simple_live_core/src/common/playback_utils.dart';
+ import 'package:simple_live_core/src/danmaku/douyu_danmaku.dart';
+ import 'package:simple_live_core/src/interface/live_danmaku.dart';
+ import 'package:simple_live_core/src/interface/live_site.dart';
+@@ -16,8 +17,6 @@ import 'package:simple_live_core/src/model/live_room_detail.dart';
+ import 'package:simple_live_core/src/model/live_status_info.dart';
+ import 'package:simple_live_core/src/model/live_play_quality.dart';
+ import 'package:simple_live_core/src/model/live_category_result.dart';
+-import 'package:html_unescape/html_unescape.dart';
+-import 'package:simple_live_core/src/scripts/douyu_sign.dart';
+ 
+ class DouyuSite implements LiveSite {
+   @override
+@@ -92,43 +91,22 @@ class DouyuSite implements LiveSite {
+     return LiveCategoryResult(hasMore: hasMore, items: items);
+   }
+ 
++  static const String _webUserAgent =
++      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
++  static const String _encryptionUrl =
++      "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption";
++  static const String _playUrl = "https://www.douyu.com/lapi/live/getH5PlayV1/";
++
+   @override
+   Future<List<LivePlayQuality>> getPlayQualites({
+     required LiveRoomDetail detail,
+   }) async {
+-    var data = detail.data.toString();
+-    data += "&cdn=&rate=-1&ver=Douyu_223061205&iar=1&ive=1&hevc=0&fa=0";
+-    List<LivePlayQuality> qualities = [];
+-    var result = await HttpClient.instance.postJson(
+-      "https://www.douyu.com/lapi/live/getH5Play/${detail.roomId}",
+-      data: data,
+-      formUrlEncoded: true,
+-    );
+-
+-    var cdns = <String>[];
+-    for (var item in result["data"]["cdnsWithName"]) {
+-      cdns.add(item["cdn"].toString());
+-    }
+-
+-    // 如果cdn以scdn开头，将其放到最后
+-    cdns.sort((a, b) {
+-      if (a.startsWith("scdn") && !b.startsWith("scdn")) {
+-        return 1;
+-      } else if (!a.startsWith("scdn") && b.startsWith("scdn")) {
+-        return -1;
+-      }
+-      return 0;
+-    });
+-
+-    for (var item in result["data"]["multirates"]) {
+-      qualities.add(
+-        LivePlayQuality(
+-          quality: item["name"].toString(),
+-          data: DouyuPlayData(item["rate"], cdns),
+-        ),
+-      );
+-    }
+-    return qualities;
++    final visitor = randomHex(32);
++    final first = await _fetchPlayBody(detail.roomId, visitor, "0", "");
++    final menu = _parseQualities(first);
++    return menu
++        .map((item) => LivePlayQuality(quality: item.label, data: item.id))
++        .toList();
+   }
+ 
+   @override
+@@ -136,38 +114,399 @@ class DouyuSite implements LiveSite {
+     required LiveRoomDetail detail,
+     required LivePlayQuality quality,
+   }) async {
+-    var args = detail.data.toString();
+-    var data = quality.data as DouyuPlayData;
+-
+-    List<String> urls = [];
+-    for (var item in data.cdns) {
+-      var url = await getPlayUrl(detail.roomId, args, data.rate, item);
+-      if (url.isNotEmpty) {
+-        urls.add(url);
++    final selected = quality.data.toString();
++    final roomId = detail.roomId;
++    final visitor = randomHex(32);
++    final started = DateTime.now().millisecondsSinceEpoch ~/ 1000;
++    final first = await _fetchPlayBody(roomId, visitor, "0", "");
++    final menu = _parseQualities(first);
++    if (menu.isEmpty) {
++      throw Exception("Unable to read qualities");
++    }
++    final defaultQuality = menu.first.id;
++    final body = selected == defaultQuality
++        ? first
++        : await _fetchPlayBody(roomId, visitor, selected, "");
++    final refreshed = _parseQualities(body);
++    if (!refreshed.any((item) => item.id == selected)) {
++      throw Exception("Selected quality is not available");
++    }
++    final urls = <String>[];
++    final seen = <String>{};
++    String? failure;
++    void addLine(Map bodyMap) {
++      try {
++        final uri = _parsePlayAddress(bodyMap, selected, started);
++        if (uri != null && seen.add(uri.toString())) {
++          urls.add(uri.toString());
++        }
++      } catch (e) {
++        failure = e.toString();
+       }
+     }
+-    return LivePlayUrl(urls: urls);
++
++    addLine(body);
++    final deadline = DateTime.now().add(const Duration(milliseconds: 1500));
++    for (final cdn in _parseAlternativeCdns(body)) {
++      if (urls.length >= 4) {
++        break;
++      }
++      final remaining = deadline.difference(DateTime.now());
++      if (remaining <= Duration.zero) {
++        failure ??= "Timeout";
++        break;
++      }
++      try {
++        final alternative = await _fetchPlayBody(
++          roomId,
++          visitor,
++          selected,
++          cdn,
++          timeout: remaining,
++        );
++        _parseQualities(alternative);
++        addLine(alternative);
++      } catch (e) {
++        failure = e.toString();
++      }
++    }
++    if (urls.isEmpty) {
++      throw Exception(failure ?? "Unable to read playback urls");
++    }
++    return LivePlayUrl(
++      urls: urls,
++      headers: {
++        "user-agent": _webUserAgent,
++        "referer": "https://www.douyu.com/",
++      },
++    );
+   }
+ 
+-  Future<String> getPlayUrl(
++  Future<Map> _fetchPlayBody(
+     String roomId,
+-    String args,
+-    int rate,
+-    String cdn,
+-  ) async {
+-    args += "&cdn=$cdn&rate=$rate";
+-    var result = await HttpClient.instance.postJson(
+-      "https://www.douyu.com/lapi/live/getH5Play/$roomId",
+-      data: args,
++    String visitor,
++    String rate,
++    String cdn, {
++    Duration? timeout,
++  }) async {
++    final referer = "https://www.douyu.com/$roomId";
++    final paramsResponse = await HttpClient.instance.getJson(
++      _encryptionUrl,
++      queryParameters: {"did": visitor},
+       header: {
+-        'referer': 'https://www.douyu.com/$roomId',
+-        'user-agent':
+-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
++        "referer": referer,
++        "user-agent": _webUserAgent,
++        "accept": "application/json, text/plain, */*",
++        "accept-language": "zh-CN,zh;q=0.9",
++      },
++      timeout: timeout ?? const Duration(seconds: 8),
++    );
++    final paramsMap = paramsResponse is Map
++        ? paramsResponse
++        : paramsResponse is String
++            ? json.decode(paramsResponse)
++            : null;
++    if (paramsMap is! Map) {
++      throw Exception("Invalid encryption response");
++    }
++    final params = _unwrapDouyuData(paramsMap, roomId);
++    final rounds = numberValue(params["enc_time"]);
++    if (rounds == null || rounds > 32) {
++      throw Exception("Invalid encryption rounds");
++    }
++    final special = numberValue(params["is_special"]);
++    final time = DateTime.now().millisecondsSinceEpoch ~/ 1000;
++    final String suffix;
++    if (special == 0) {
++      suffix = "$roomId$time";
++    } else if (special == 1) {
++      suffix = "";
++    } else {
++      throw Exception("Invalid encryption mode");
++    }
++    final key = params["key"]?.toString() ?? "";
++    final rand = params["rand_str"]?.toString() ?? "";
++    if (key.isEmpty || key.length > 1024 || rand.isEmpty || rand.length > 1024) {
++      throw Exception("Invalid encryption fields");
++    }
++    var value = rand;
++    for (var i = 0; i < rounds; i++) {
++      value = md5Hex("$value$key");
++    }
++    final auth = md5Hex("$value$key$suffix");
++    final encData = params["enc_data"]?.toString() ?? "";
++    if (encData.isEmpty || encData.length > 8192) {
++      throw Exception("Invalid enc_data");
++    }
++    final response = await HttpClient.instance.postJson(
++      "$_playUrl$roomId",
++      data: {
++        "enc_data": encData,
++        "auth": auth,
++        "did": visitor,
++        "tt": time.toString(),
++        "cdn": cdn,
++        "ver": "Douyu_new",
++        "rate": rate,
++        "hevc": "0",
++        "iar": "0",
++        "fa": "0",
++        "ive": "0",
++        "sov": "0",
++      },
++      header: {
++        "referer": referer,
++        "user-agent": _webUserAgent,
++        "accept": "application/json, text/plain, */*",
++        "accept-language": "zh-CN,zh;q=0.9",
+       },
+       formUrlEncoded: true,
++      timeout: timeout ?? const Duration(seconds: 8),
+     );
++    final responseMap = response is Map
++        ? response
++        : response is String
++            ? json.decode(response)
++            : null;
++    if (responseMap is! Map) {
++      throw Exception("Invalid play response");
++    }
++    return _unwrapDouyuData(responseMap, roomId);
++  }
+ 
+-    return "${result["data"]["rtmp_url"]}/${HtmlUnescape().convert(result["data"]["rtmp_live"].toString())}";
++  Map _unwrapDouyuData(Map response, String roomId) {
++    final errorCode = numberValue(response["error"]);
++    if (errorCode != null && errorCode != 0) {
++      throw Exception("Douyu request failed: $errorCode");
++    }
++    final code = numberValue(response["code"]);
++    if (code != null && code != 0) {
++      throw Exception("Douyu request failed: $code");
++    }
++    final body = mapValue(response["data"]);
++    if (body == null) {
++      throw Exception("Missing Douyu data");
++    }
++    if (lockedKeys(response, playLockedKeys.toList()) ||
++        lockedKeys(body, [...roomLockedKeys, ...playLockedKeys])) {
++      throw Exception("Douyu room is restricted");
++    }
++    final returnedRoomId = numberValue(body["room_id"]);
++    final expected = numberValue(roomId);
++    if (returnedRoomId != null &&
++        expected != null &&
++        returnedRoomId != expected) {
++      throw Exception("Room id mismatch");
++    }
++    return body;
++  }
++
++  List<_DouyuQuality> _parseQualities(Map body) {
++    final actual = numberValue(body["rate"]);
++    if (actual == null) {
++      throw Exception("Missing Douyu rate");
++    }
++    final rows = arrayValue(body["multirates"]);
++    if (rows != null && rows.length > 32) {
++      throw Exception("Too many Douyu rates");
++    }
++    final lockedRates = <int>{};
++    for (final item in rows ?? const []) {
++      final row = mapValue(item);
++      if (row == null) {
++        continue;
++      }
++      if (lockedKeys(row, [...roomLockedKeys, ...playLockedKeys])) {
++        final rate = numberValue(row["rate"]);
++        if (rate != null) {
++          lockedRates.add(rate);
++        }
++      }
++    }
++    if (lockedRates.contains(actual)) {
++      throw Exception("Douyu quality is restricted");
++    }
++    final result = <_DouyuQuality>[];
++    final seen = <int>{};
++    var startIndex = -1;
++    if (rows != null) {
++      for (var i = 0; i < rows.length; i++) {
++        final row = mapValue(rows[i]);
++        if (row != null && numberValue(row["rate"]) == actual) {
++          startIndex = i;
++          break;
++        }
++      }
++    }
++    if (startIndex == -1) {
++      result.add(_DouyuQuality(id: actual.toString(), label: "Default"));
++      startIndex = 0;
++    }
++    if (rows != null) {
++      for (var i = startIndex; i < rows.length; i++) {
++        final row = mapValue(rows[i]);
++        if (row == null) {
++          continue;
++        }
++        final id = numberValue(row["rate"]);
++        if (id == null) {
++          continue;
++        }
++        if (id == 0 && actual != 0) {
++          continue;
++        }
++        if (!seen.add(id)) {
++          continue;
++        }
++        var name = textValue(row["name"], limit: 24);
++        if (name.isEmpty ||
++            name.contains("/") ||
++            name.contains("?") ||
++            name.contains("=") ||
++            name.contains("&")) {
++          name = "Quality $id";
++        }
++        result.add(_DouyuQuality(id: id.toString(), label: name));
++      }
++    }
++    return result;
++  }
++
++  List<String> _parseAlternativeCdns(Map body) {
++    final rows = arrayValue(body["cdnsWithName"]);
++    if (rows == null || rows.length > 32) {
++      return const [];
++    }
++    final seen = <String>{body["rtmp_cdn"]?.toString() ?? ""};
++    for (final item in rows) {
++      final row = mapValue(item);
++      if (row == null) {
++        continue;
++      }
++      if (lockedKeys(row, [...roomLockedKeys, ...playLockedKeys])) {
++        final cdn = row["cdn"]?.toString();
++        if (cdn != null) {
++          seen.add(cdn);
++        }
++      }
++    }
++    final names = <String>[];
++    for (final item in rows) {
++      final row = mapValue(item);
++      if (row == null) {
++        continue;
++      }
++      final cdn = row["cdn"]?.toString() ?? "";
++      if (cdn.isEmpty ||
++          cdn.length > 64 ||
++          !RegExp(r"^[A-Za-z0-9_-]+$").hasMatch(cdn)) {
++        continue;
++      }
++      if (seen.add(cdn)) {
++        names.add(cdn);
++      }
++    }
++    names.sort((a, b) {
++      final aScdn = a.startsWith("scdn");
++      final bScdn = b.startsWith("scdn");
++      if (aScdn == bScdn) {
++        return 0;
++      }
++      return aScdn ? 1 : -1;
++    });
++    return names.take(3).toList();
++  }
++
++  Uri? _parsePlayAddress(Map body, String selected, int started) {
++    final rate = numberValue(body["rate"]);
++    if (rate == null || rate.toString() != selected) {
++      throw Exception("Douyu rate mismatch");
++    }
++    if (body["rtmp_url"] == null && body["rtmp_live"] == null) {
++      throw Exception("Douyu requires verification");
++    }
++    final raw = _splitFlv(body);
++    if (raw == null) {
++      throw Exception("Invalid Douyu stream");
++    }
++    final uri = parseMediaUri(
++      raw,
++      hostSuffixes: const [".douyucdn.cn", ".douyucdn2.cn"],
++      upgradeHttp: true,
++      allowHls: false,
++      requireFlv: true,
++    );
++    if (uri == null) {
++      throw Exception("Unsupported Douyu stream");
++    }
++    final expiresAt = _douyuExpiry(uri, started);
++    if (isExpired(expiresAt)) {
++      throw Exception("Douyu stream expired");
++    }
++    return uri;
++  }
++
++  String? _splitFlv(Map body) {
++    final base = body["rtmp_url"]?.toString() ?? "";
++    final path = body["rtmp_live"]?.toString() ?? "";
++    if (base.isEmpty ||
++        path.isEmpty ||
++        base.contains("?") ||
++        base.contains("#") ||
++        path.startsWith("/") ||
++        path.contains("://")) {
++      return null;
++    }
++    final trimmed = base.endsWith("/")
++        ? base.substring(0, base.length - 1)
++        : base;
++    return "$trimmed/${_decodeSeparators(path)}";
++  }
++
++  String _decodeSeparators(String input) {
++    final parts = input.split("&");
++    if (parts.isEmpty) {
++      return input;
++    }
++    final output = <String>[parts.first];
++    for (final part in parts.skip(1)) {
++      var value = part;
++      for (final prefix in const ["amp;", "#38;", "#x26;", "#X26;"]) {
++        if (value.startsWith(prefix)) {
++          value = value.substring(prefix.length);
++          break;
++        }
++      }
++      output.add("&$value");
++    }
++    return output.join();
++  }
++
++  int? _douyuExpiry(Uri uri, int issuedAt) {
++    int? result;
++    uri.queryParametersAll.forEach((key, values) {
++      for (final value in values) {
++        int? parsed;
++        if (const ["expires", "expire", "deadline", "expire_time"]
++            .contains(key)) {
++          parsed = int.tryParse(value);
++          if (parsed != null && key == "expire") {
++            if (parsed == 0) {
++              continue;
++            }
++            if (parsed >= 1 && parsed <= 86400) {
++              parsed = issuedAt + parsed;
++            }
++          }
++        } else if (const ["wsTime", "txTime"].contains(key)) {
++          parsed = int.tryParse(value, radix: 16);
++        }
++        if (parsed != null && (result == null || parsed < result!)) {
++          result = parsed;
++        }
++      }
++    });
++    return result;
+   }
+ 
+   @override
+@@ -210,17 +549,6 @@ class DouyuSite implements LiveSite {
+     );
+     String? showTime = h5RoomInfo["data"]?["show_time"]?.toString();
+ 
+-    var jsEncResult = await HttpClient.instance.getText(
+-      "https://www.douyu.com/swf_api/homeH5Enc?rids=$roomId",
+-      queryParameters: {},
+-      header: {
+-        'referer': 'https://www.douyu.com/$roomId',
+-        'user-agent':
+-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
+-      },
+-    );
+-    var crptext = json.decode(jsEncResult)["data"]["room$roomId"].toString();
+-
+     if (showTime != null && showTime.isNotEmpty) {
+       try {
+         int startTimeStamp = int.parse(showTime);
+@@ -250,7 +578,7 @@ class DouyuSite implements LiveSite {
+       notice: "",
+       status: roomInfo["show_status"] == 1 && roomInfo["videoLoop"] != 1,
+       danmakuData: roomInfo["room_id"].toString(),
+-      data: DouyuSign.getSign(crptext, roomInfo["room_id"].toString()),
++      data: null,
+       url: "https://www.douyu.com/$roomId",
+       isRecord: roomInfo["videoLoop"] == 1,
+       showTime: showTime,
+@@ -410,8 +738,9 @@ class DouyuSite implements LiveSite {
+   }
+ }
+ 
+-class DouyuPlayData {
+-  final int rate;
+-  final List<String> cdns;
+-  DouyuPlayData(this.rate, this.cdns);
++class _DouyuQuality {
++  final String id;
++  final String label;
++
++  _DouyuQuality({required this.id, required this.label});
+ }
+diff --git a/simple_live_core/lib/src/huya_site.dart b/simple_live_core/lib/src/huya_site.dart
+index 277638e..c52dab3 100644
+--- a/simple_live_core/lib/src/huya_site.dart
++++ b/simple_live_core/lib/src/huya_site.dart
+@@ -3,14 +3,9 @@ import 'dart:math';
+ 
+ import 'package:simple_live_core/simple_live_core.dart';
+ import 'package:simple_live_core/src/common/http_client.dart';
++import 'package:simple_live_core/src/common/playback_utils.dart';
+ import 'package:crypto/crypto.dart';
+-import 'package:simple_live_core/src/model/tars/get_cdn_token_ex_req.dart';
+-import 'package:simple_live_core/src/model/tars/get_cdn_token_ex_resp.dart';
+-import 'package:simple_live_core/src/model/tars/get_cdn_token_req.dart';
+-import 'package:simple_live_core/src/model/tars/get_cdn_token_resp.dart';
+-import 'package:simple_live_core/src/model/tars/huya_user_id.dart';
+ import 'package:simple_live_core/src/model/live_status_info.dart';
+-import 'package:tars_dart/tars/net/base_tars_http.dart';
+ 
+ class HuyaSite implements LiveSite {
+   static const baseUrl = "https://m.huya.com/";
+@@ -19,17 +14,10 @@ class HuyaSite implements LiveSite {
+ 
+   static const String HYSDK_UA =
+       "HYSDK(Windows, 30000002)_APP(pc_exe&7060000&official)_SDK(trans&2.32.3.5646)";
++  static const String _desktopUserAgent =
++      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
++  static const String _webUrl = "https://www.huya.com/";
+ 
+-  static Map<String, String> requestHeaders =  {
+-      'Origin': baseUrl,
+-      'Referer': baseUrl,
+-      'User-Agent': HYSDK_UA,
+-  };
+-
+-  final BaseTarsHttp tupClient =
+-  BaseTarsHttp("http://wup.huya.com", "liveui", headers: requestHeaders);
+-
+-  String? playUserAgent;
+   @override
+   String id = "huya";
+ 
+@@ -129,184 +117,472 @@ class HuyaSite implements LiveSite {
+ 
+   @override
+   Future<List<LivePlayQuality>> getPlayQualites(
+-      {required LiveRoomDetail detail}) {
+-    List<LivePlayQuality> qualities = <LivePlayQuality>[];
+-    var urlData = detail.data as HuyaUrlDataModel;
+-    if (urlData.bitRates.isEmpty) {
+-      urlData.bitRates = [
+-        HuyaBitRateModel(
+-          name: "原画",
+-          bitRate: 0,
+-        ),
+-        HuyaBitRateModel(name: "高清", bitRate: 2000),
+-      ];
++      {required LiveRoomDetail detail}) async {
++    var data = detail.data is _HuyaPlaybackData
++        ? detail.data as _HuyaPlaybackData
++        : await _fetchHuyaPlaybackData(detail.roomId);
++    var stream = data.stream;
++    if (stream == null) {
++      stream = await _loadHuyaStream(detail.roomId);
+     }
+-    // if (urlData.lines.isEmpty) {
+-    //   urlData.lines = [
+-    //     HuyaLineModel(line: "tx.flv.huya.com", lineType: HuyaLineType.flv,),
+-    //     HuyaLineModel(line: "bd.flv.huya.com", lineType: HuyaLineType.flv),
+-    //     HuyaLineModel(line: "al.flv.huya.com", lineType: HuyaLineType.flv),
+-    //     HuyaLineModel(line: "hw.flv.huya.com", lineType: HuyaLineType.flv),
+-    //   ];
+-    // }
+-    //var url = getRealUrl(urlData.url);
+-
+-    for (var item in urlData.bitRates) {
+-      // var urls = <String>[];
+-      // for (var line in urlData.lines) {
+-      //   var src = line.line;
+-      //   src += "/${line.streamName}";
+-      //   if (line.lineType == HuyaLineType.flv) {
+-      //     //src = src.replaceAll(".m3u8", ".flv");
+-      //     src += ".flv";
+-      //   }
+-      //   if (line.lineType == HuyaLineType.hls) {
+-      //     src += ".m3u8";
+-      //   }
+-      //   var parms = processAnticode(
+-      //     line.lineType == HuyaLineType.flv
+-      //         ? line.flvAntiCode
+-      //         : line.hlsAntiCode,
+-      //     urlData.uid,
+-      //     line.streamName,
+-      //   );
+-      //   src += "?$parms";
+-      //   if (item.bitRate > 0) {
+-      //     src += "&ratio=${item.bitRate}";
+-      //   }
+-      //   urls.add(src);
+-      // }
+-
+-      qualities.add(LivePlayQuality(
+-        data: {
+-          "urls": urlData.lines,
+-          "bitRate": item.bitRate,
+-        },
+-        quality: item.name,
+-      ));
++    if (_huyaForbidden(data.status) || !_huyaIsLive(data.status)) {
++      throw Exception("Huya room is offline or restricted");
+     }
+-
+-    return Future.value(qualities);
+-  }
+-
+-  // 每次访问播放虎牙都需要获取一次，不太合理，倾向于在客户端获取保存替换
+-  Future<String> getHuYaUA() async {
+-    if (playUserAgent != null) {
+-      return playUserAgent!;
+-    }
+-    try {
+-      var result = await HttpClient.instance.getJson(
+-        "https://github.iill.moe/xiaoyaocz/dart_simple_live/master/assets/play_config.json",
+-        queryParameters: {
+-          "ts": DateTime.now().millisecondsSinceEpoch,
+-        },
+-      );
+-      playUserAgent = json.decode(result)['huya']['user_agent'];
+-    } catch (e) {
+-      CoreLog.error(e);
+-    }
+-    return playUserAgent ?? HYSDK_UA;
++    final qualities = _parseHuyaQualities(stream);
++    return qualities
++        .map((item) => LivePlayQuality(quality: item.label, data: item.id))
++        .toList();
+   }
+ 
+   @override
+   Future<LivePlayUrl> getPlayUrls(
+       {required LiveRoomDetail detail,
+       required LivePlayQuality quality}) async {
+-    var ls = <String>[];
+-    for (var element in quality.data["urls"]) {
+-      var line = element as HuyaLineModel;
+-      var url = await getPlayUrl(line, quality.data["bitRate"]);
+-      ls.add(url);
+-    }
+-    // 最新UA需要额外验证，此方法暂时弃用
+-    // var ua = await getHuYaUA();
++    final rate = numberValue(quality.data);
++    if (rate == null || rate > 2147483647) {
++      throw Exception("Invalid Huya quality");
++    }
++    var data = detail.data is _HuyaPlaybackData
++        ? detail.data as _HuyaPlaybackData
++        : await _fetchHuyaPlaybackData(detail.roomId);
++    var stream = data.stream;
++    if (stream == null) {
++      stream = await _loadHuyaStream(detail.roomId);
++    }
++    if (_huyaForbidden(data.status) || !_huyaIsLive(data.status)) {
++      throw Exception("Huya room is offline or restricted");
++    }
++    final menu = _parseHuyaQualities(stream);
++    final ratio = rate.toString();
++    if (!menu.any((item) => item.id == ratio)) {
++      throw Exception("Huya quality is not available");
++    }
++    final streamData = arrayValue(stream["data"]);
++    final firstStream =
++        streamData == null || streamData.isEmpty ? null : mapValue(streamData[0]);
++    final rawLines = firstStream == null
++        ? null
++        : arrayValue(firstStream["gameStreamInfoList"]);
++    if (rawLines == null) {
++      throw Exception("Missing Huya lines");
++    }
++    final indexed = <_HuyaLineEntry>[];
++    for (var i = 0; i < rawLines.length && i < 16; i++) {
++      final line = mapValue(rawLines[i]);
++      if (line != null) {
++        indexed.add(_HuyaLineEntry(line: line, order: i));
++      }
++    }
++    indexed.sort((a, b) {
++      final aPriority = _huyaCdnPriority(a.line["sCdnType"]?.toString());
++      final bPriority = _huyaCdnPriority(b.line["sCdnType"]?.toString());
++      if (aPriority != bPriority) {
++        return aPriority.compareTo(bPriority);
++      }
++      return a.order.compareTo(b.order);
++    });
++    final urls = <String>[];
++    final seen = <String>{};
++    for (final entry in indexed) {
++      final url = _buildHuyaUrl(entry.line, ratio);
++      if (url != null && seen.add(url)) {
++        urls.add(url);
++      }
++    }
++    if (urls.isEmpty) {
++      throw Exception("No available Huya playback urls");
++    }
+     return LivePlayUrl(
+-      urls: ls,
+-      headers: {"user-agent": HYSDK_UA},
++      urls: urls,
++      headers: {
++        "user-agent": HYSDK_UA,
++        "referer": _webUrl,
++      },
+     );
+   }
+ 
+-  Future<String> getPlayUrl(HuyaLineModel line, int bitRate) async {
+-    var antiCode = await getCndTokenInfoEx(line.streamName);
+-    antiCode = buildAntiCode(line.streamName, line.presenterUid, antiCode);
+-    var url = '${line.line}/${line.streamName}.flv?${antiCode}&codec=264';
+-    if (bitRate > 0) {
+-      url += "&ratio=$bitRate";
++  int _huyaCdnPriority(String? type) {
++    if (type == "HS") {
++      return 0;
++    }
++    if (type == "TX") {
++      return 1;
++    }
++    if (type == "AL") {
++      return 3;
++    }
++    return 2;
++  }
++
++  List<_HuyaQuality> _parseHuyaQualities(Map stream) {
++    final result = <_HuyaQuality>[];
++    final entries = arrayValue(stream["vMultiStreamInfo"]) ?? const [];
++    for (final item in entries.take(32)) {
++      final entry = mapValue(item);
++      if (entry == null) {
++        continue;
++      }
++      if (numberValue(entry["iCodecType"]) != 0) {
++        continue;
++      }
++      final label = textValue(entry["sDisplayName"], limit: 32);
++      if (label.isEmpty || label.toUpperCase().contains("HDR")) {
++        continue;
++      }
++      final rate = numberValue(entry["iBitRate"]);
++      if (rate == null || rate > 2147483647) {
++        continue;
++      }
++      final id = rate.toString();
++      if (!result.any((quality) => quality.id == id)) {
++        result.add(_HuyaQuality(id: id, label: label));
++      }
++    }
++    if (result.isEmpty) {
++      throw Exception("No available Huya qualities");
++    }
++    return result;
++  }
++
++  String? _buildHuyaUrl(Map line, String ratio) {
++    final baseRaw = line["sFlvUrl"]?.toString() ?? "";
++    final base = Uri.tryParse(baseRaw);
++    if (base == null ||
++        (base.scheme != "http" && base.scheme != "https") ||
++        !base.host.endsWith(".huya.com") ||
++        base.hasPort ||
++        base.userInfo.isNotEmpty ||
++        base.hasQuery ||
++        base.hasFragment ||
++        line["sFlvUrlSuffix"]?.toString() != "flv") {
++      return null;
++    }
++    final httpsBase = base.replace(scheme: "https");
++    final name = line["sStreamName"]?.toString() ?? "";
++    if (name.isEmpty ||
++        name.length > 512 ||
++        !RegExp(r"^[A-Za-z0-9._-]+$").hasMatch(name)) {
++      return null;
++    }
++    var query = line["sFlvAntiCode"]?.toString() ?? "";
++    if (query.isEmpty ||
++        query.length > 6144 ||
++        query.contains(RegExp(r"[\x00-\x1f\x7f]"))) {
++      return null;
++    }
++    query = query.replaceAll("&amp;", "&");
++    if (query.contains("#") || query.contains("?") || query.contains("&amp;")) {
++      return null;
++    }
++
++    var fields = <String, String>{};
++    try {
++      fields = _parseHuyaQuery(query);
++    } catch (_) {
++      return null;
++    }
++    final wsSecret = fields["wsSecret"] ?? "";
++    final wsTime = fields["wsTime"] ?? "";
++    final expiry = int.tryParse(wsTime, radix: 16);
++    if (wsSecret.isEmpty || expiry == null) {
++      return null;
++    }
++    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
++    if (expiry <= now) {
++      return null;
++    }
++    if (fields.containsKey("ratio")) {
++      return null;
++    }
++
++    var finalQuery = query;
++    if (fields.containsKey("fm") && !fields.containsKey("seqid")) {
++      const allowed = {"wsSecret", "wsTime", "fm", "ctype", "fs", "t"};
++      if (fields.keys.any((key) => !allowed.contains(key))) {
++        return null;
++      }
++      if (fields.containsKey("t") && fields["t"] != "0") {
++        return null;
++      }
++      final ctype = fields["ctype"] ?? "";
++      final fs = fields["fs"] ?? "";
++      final fm = fields["fm"] ?? "";
++      final channel = numberValue(line["lChannelId"]);
++      if (ctype.isEmpty ||
++          fs.isEmpty ||
++          fm.isEmpty ||
++          channel == null ||
++          channel == 0) {
++        return null;
++      }
++      String prefix;
++      try {
++        final decoded = base64.decode(fm.replaceAll(" ", "+"));
++        final decodedText = utf8.decode(decoded);
++        const suffix = r"_$0_$1_$2_$3";
++        if (!decodedText.endsWith(suffix)) {
++          return null;
++        }
++        prefix = decodedText.substring(0, decodedText.length - suffix.length);
++      } catch (_) {
++        return null;
++      }
++      if (prefix.isEmpty ||
++          prefix.length > 128 ||
++          prefix.codeUnits.any((c) => c < 32 || c > 126)) {
++        return null;
++      }
++      final nowMillis = DateTime.now().millisecondsSinceEpoch;
++      final seq = nowMillis + channel;
++      final low = channel & 0xFFFFFFFF;
++      final high = channel - low;
++      final rotatedLow = ((low << 8) & 0xFFFFFFFF) | (low >> 24);
++      final rotated = high | rotatedLow;
++      final tag = md5Hex("$seq|$ctype|0");
++      final value = md5Hex("${prefix}_${rotated}_${name}_${tag}_$wsTime");
++      final pairs = <MapEntry<String, String>>[
++        MapEntry("wsSecret", value),
++        MapEntry("wsTime", wsTime),
++        MapEntry("seqid", seq.toString()),
++        MapEntry("ctype", ctype),
++        MapEntry("ver", "1"),
++        MapEntry("fs", fs),
++        MapEntry("fm", fm.replaceAll(" ", "+")),
++        MapEntry("t", "0"),
++        MapEntry("u", rotated.toString()),
++        MapEntry("codec", "264"),
++      ];
++      if (ratio != "0") {
++        pairs.add(MapEntry("ratio", ratio));
++      }
++      finalQuery = encodeQueryPairs(pairs);
++    } else if (ratio != "0") {
++      finalQuery = "$query&ratio=$ratio";
++    }
++
++    final baseText = httpsBase.toString().replaceAll(RegExp(r"/$"), "");
++    final url = "$baseText/$name.flv?$finalQuery";
++    final uri = parseMediaUri(
++      url,
++      hostSuffixes: const [".huya.com"],
++      requireFlv: true,
++      allowHls: false,
++    );
++    if (uri == null) {
++      return null;
+     }
+-    return url;
++    final finalExpiry = queryExpiry(
++      uri,
++      numericKeys: const {},
++      hexKeys: const {"wsTime"},
++    );
++    if (isExpired(finalExpiry)) {
++      return null;
++    }
++    return uri.toString();
+   }
+ 
+-  // 构造 anticode, python转写
+-  /// [stream] streamname [presenterUid] 用户id [antiCode] 页面anti
+-  ///
+-  /// return ture anticode
+-  String buildAntiCode(String stream, int presenterUid, String antiCode) {
+-    var mapAnti = Uri(query: antiCode).queryParametersAll;
+-    if (!mapAnti.containsKey("fm")) {
+-      return antiCode;
++  Map<String, String> _parseHuyaQuery(String query) {
++    final result = <String, String>{};
++    for (final part in query.split("&")) {
++      if (part.isEmpty) {
++        continue;
++      }
++      final index = part.indexOf("=");
++      final rawKey = index == -1 ? part : part.substring(0, index);
++      final rawValue = index == -1 ? "" : part.substring(index + 1);
++      final key = Uri.decodeComponent(rawKey);
++      final value = Uri.decodeComponent(rawValue);
++      if (key.isEmpty || result.containsKey(key)) {
++        throw Exception("Duplicate query key");
++      }
++      result[key] = value;
+     }
++    return result;
++  }
+ 
+-    var ctype = mapAnti["ctype"]?.first ?? "huya_pc_exe";
+-    var platformId = int.tryParse(mapAnti["t"]?.first ?? "0");
++  Future<String> _getDesktopPage(String roomId) async {
++    final result = await HttpClient.instance.getText(
++      "$_webUrl$roomId",
++      header: {
++        "user-agent": _desktopUserAgent,
++        "referer": _webUrl,
++      },
++      timeout: const Duration(seconds: 8),
++    );
++    return result;
++  }
+ 
+-    bool isWap = platformId == 103;
+-    var clacStartTime = DateTime.now().millisecondsSinceEpoch;
++  Future<_HuyaPlaybackData> _fetchHuyaPlaybackData(String roomId) async {
++    final doc = await _getDesktopPage(roomId);
++    return _parseHuyaPlaybackData(doc, roomId);
++  }
+ 
+-    CoreLog.i(
+-        "using $presenterUid | ctype-{$ctype} | platformId - {$platformId} | isWap - {$isWap} | $clacStartTime");
++  _HuyaPlaybackData _parseHuyaPlaybackData(String doc, String roomId) {
++    final status = _extractObject(doc, "var TT_ROOM_DATA");
++    final profile = _extractObject(doc, "var TT_PROFILE_INFO");
++    if (status == null || profile == null) {
++      throw Exception("Invalid Huya room page");
++    }
++    final id = numberValue(profile["profileRoom"]);
++    final expected = numberValue(roomId);
++    if (id != null && expected != null && id != expected) {
++      throw Exception("Huya room id mismatch");
++    }
++    Map? stream;
++    try {
++      stream = _extractHuyaStream(doc);
++    } catch (_) {
++      stream = null;
++    }
++    final statusData = arrayValue(stream?["data"]);
++    final firstStatus = statusData == null || statusData.isEmpty
++        ? null
++        : mapValue(statusData[0]);
++    final streamInfo = firstStatus == null
++        ? null
++        : arrayValue(firstStatus["gameStreamInfoList"]);
++    final firstInfo = streamInfo == null || streamInfo.isEmpty
++        ? null
++        : mapValue(streamInfo[0]);
++    var channelId =
++        firstInfo == null ? 0 : (numberValue(firstInfo["lChannelId"]) ?? 0);
++    var subChannelId =
++        firstInfo == null ? 0 : (numberValue(firstInfo["lSubChannelId"]) ?? 0);
++    if (channelId == 0) {
++      final match =
++          RegExp(r'lChannelId"\s*:\s*([0-9]+)').firstMatch(doc);
++      channelId = int.tryParse(match?.group(1) ?? "") ?? 0;
++    }
++    if (subChannelId == 0) {
++      final match =
++          RegExp(r'lSubChannelId"\s*:\s*([0-9]+)').firstMatch(doc);
++      subChannelId = int.tryParse(match?.group(1) ?? "") ?? 0;
++    }
++    return _HuyaPlaybackData(
++      roomId: id?.toString() ?? roomId,
++      status: status,
++      profile: profile,
++      stream: stream,
++      yyid: numberValue(profile["yyid"]) ?? 0,
++      channelId: channelId,
++      subChannelId: subChannelId,
++    );
++  }
+ 
+-    var seqId = presenterUid + clacStartTime;
+-    final secretHash =
+-        md5.convert(utf8.encode('$seqId|$ctype|$platformId')).toString();
++  Future<Map> _loadHuyaStream(String roomId) async {
++    final data = await _fetchHuyaPlaybackData(roomId);
++    final stream = data.stream;
++    if (stream == null) {
++      throw Exception("Missing Huya stream");
++    }
++    if (_huyaForbidden(data.status)) {
++      throw Exception("Huya room is restricted");
++    }
++    return stream;
++  }
+ 
+-    final convertUid = rotl64(presenterUid);
+-    final calcUid = isWap ? presenterUid : convertUid;
+-    final fm = Uri.decodeComponent(mapAnti['fm']!.first);
+-    final secretPrefix = utf8.decode(base64.decode(fm)).split('_').first;
+-    var wsTime = mapAnti['wsTime']!.first;
+-    final secretStr =
+-        '${secretPrefix}_${calcUid}_${stream}_${secretHash}_$wsTime';
++  bool _huyaForbidden(Map status) {
++    for (final key in const ["isPayRoom", "isSecret", "isRedirectHuya"]) {
++      if (flagValue(status[key])) {
++        return true;
++      }
++    }
++    return false;
++  }
+ 
+-    final wsSecret = md5.convert(utf8.encode(secretStr)).toString();
++  bool _huyaIsLive(Map status) {
++    final replay = status["isReplay"];
++    if (replay == true || numberValue(replay) == 1) {
++      return false;
++    }
++    final on = status["isOn"];
++    if (on is bool) {
++      return on;
++    }
++    final value = numberValue(on);
++    if (value != null) {
++      return value == 1;
++    }
++    return false;
++  }
+ 
+-    final rnd = Random();
+-    final ct =
+-        ((int.parse(wsTime, radix: 16) + rnd.nextDouble()) * 1000).toInt();
+-    final uuid = (((ct % 1e10) + rnd.nextDouble()) * 1e3 % 0xffffffff)
+-        .toInt()
+-        .toString();
+-    final Map<String, dynamic> antiCodeRes = {
+-      'wsSecret': wsSecret,
+-      'wsTime': wsTime,
+-      'seqid': seqId,
+-      'ctype': ctype,
+-      'ver': '1',
+-      'fs': mapAnti['fs']!.first,
+-      'fm': Uri.encodeComponent(mapAnti['fm']!.first),
+-      't': platformId,
+-    };
+-    if (isWap) {
+-      antiCodeRes.addAll({
+-        'uid': presenterUid,
+-        'uuid': uuid,
+-      });
+-    } else {
+-      antiCodeRes['u'] = convertUid;
++  Map? _extractHuyaStream(String doc) {
++    final configIndex = doc.indexOf("var hyPlayerConfig");
++    if (configIndex == -1) {
++      return null;
++    }
++    final marker = RegExp(r'''["']?stream["']?\s*:''');
++    final match = marker.firstMatch(doc.substring(configIndex));
++    if (match == null) {
++      return null;
++    }
++    final startOffset = configIndex + match.end;
++    final object = _extractObjectAt(doc, startOffset);
++    if (object == null) {
++      return null;
++    }
++    final data = arrayValue(object["data"]);
++    final firstData = data == null || data.isEmpty ? null : mapValue(data[0]);
++    final liveInfo =
++        firstData == null ? null : mapValue(firstData["gameLiveInfo"]);
++    if (liveInfo == null || liveInfo["profileRoom"] == null) {
++      return null;
+     }
++    return object;
++  }
+ 
+-    return antiCodeRes.entries.map((e) => '${e.key}=${e.value}').join('&');
++  Map? _extractObject(String doc, String marker) {
++    final index = doc.indexOf(marker);
++    if (index == -1) {
++      return null;
++    }
++    final start = doc.indexOf("{", index + marker.length);
++    if (start == -1) {
++      return null;
++    }
++    return _extractObjectAt(doc, start);
+   }
+ 
+-  /// return sFlvToken
+-  Future<String> getCndTokenInfoEx(String stream) async {
+-    var func = "getCdnTokenInfoEx";
+-    var tid = HuyaUserId();
+-    tid.sHuYaUA = "pc_exe&7060000&official";
+-    var tReq = GetCdnTokenExReq();
+-    tReq.tId = tid;
+-    tReq.sStreamName = stream;
+-    var resp = await tupClient.tupRequest(func, tReq, GetCdnTokenExResp());
+-    return resp.sFlvToken;
++  Map? _extractObjectAt(String doc, int start) {
++    var foundStart = start;
++    while (foundStart < doc.length && doc[foundStart] != "{") {
++      if (doc[foundStart].trim().isNotEmpty) {
++        return null;
++      }
++      foundStart++;
++    }
++    if (foundStart >= doc.length) {
++      return null;
++    }
++    var depth = 0;
++    var inString = false;
++    var escaped = false;
++    for (var i = foundStart; i < doc.length; i++) {
++      final ch = doc.codeUnitAt(i);
++      if (inString) {
++        if (escaped) {
++          escaped = false;
++        } else if (ch == 0x5C) {
++          escaped = true;
++        } else if (ch == 0x22) {
++          inString = false;
++        }
++        continue;
++      }
++      if (ch == 0x22) {
++        inString = true;
++      } else if (ch == 0x7B) {
++        depth++;
++      } else if (ch == 0x7D) {
++        depth--;
++        if (depth == 0) {
++          final decoded = json.decode(doc.substring(foundStart, i + 1));
++          return decoded is Map ? decoded : null;
++        }
++      }
++    }
++    return null;
+   }
+ 
+   @override
+@@ -347,71 +623,32 @@ class HuyaSite implements LiveSite {
+ 
+   @override
+   Future<LiveRoomDetail> getRoomDetail({required String roomId}) async {
+-    var roomInfo = await _getRoomInfo(roomId);
+-    var tLiveInfo = roomInfo["roomInfo"]["tLiveInfo"];
+-    var tProfileInfo = roomInfo["roomInfo"]["tProfileInfo"];
+-
+-    var title = tLiveInfo["sIntroduction"]?.toString() ?? "";
++    final id = roomId.trim();
++    final doc = await _getDesktopPage(id);
++    final data = _parseHuyaPlaybackData(doc, id);
++    final status = data.status;
++    final profile = data.profile;
++    var title = textValue(status["introduction"], limit: 256);
+     if (title.isEmpty) {
+-      title = tLiveInfo["sRoomName"]?.toString() ?? "";
+-    }
+-    var huyaLines = <HuyaLineModel>[];
+-    var huyaBiterates = <HuyaBitRateModel>[];
+-    //读取可用线路
+-    var lines = tLiveInfo["tLiveStreamInfo"]["vStreamInfo"]["value"];
+-    for (var item in lines) {
+-      if ((item["sFlvUrl"]?.toString() ?? "").isNotEmpty) {
+-        huyaLines.add(HuyaLineModel(
+-          line: item["sFlvUrl"].toString(),
+-          lineType: HuyaLineType.flv,
+-          flvAntiCode: item["sFlvAntiCode"].toString(),
+-          hlsAntiCode: item["sHlsAntiCode"].toString(),
+-          streamName: item["sStreamName"].toString(),
+-          cdnType: item["sCdnType"].toString(),
+-          presenterUid: roomInfo["topSid"]??0,
+-        ));
+-      }
+-    }
+-
+-    //清晰度
+-    var biterates = tLiveInfo["tLiveStreamInfo"]["vBitRateInfo"]["value"];
+-    for (var item in biterates) {
+-      var name = item["sDisplayName"].toString();
+-      if (name.contains("HDR")) {
+-        continue;
+-      }
+-      huyaBiterates.add(HuyaBitRateModel(
+-        bitRate: item["iBitRate"],
+-        name: name,
+-      ));
++      title = "Huya room $id";
+     }
+-
+-    var topSid = roomInfo["topSid"];
+-    var subSid = roomInfo["subSid"];
+-
+     return LiveRoomDetail(
+-      cover: tLiveInfo["sScreenshot"].toString(),
+-      online: tLiveInfo["lTotalCount"],
+-      roomId: tLiveInfo["lProfileRoom"].toString(),
++      cover: textValue(status["screenshot"], limit: 2048),
++      online: numberValue(status["totalCount"]) ?? 0,
++      roomId: data.roomId,
+       title: title,
+-      userName: tProfileInfo["sNick"].toString(),
+-      userAvatar: tProfileInfo["sAvatar180"].toString(),
+-      introduction: tLiveInfo["sIntroduction"].toString(),
+-      notice: roomInfo["welcomeText"].toString(),
+-      status: roomInfo["roomInfo"]["eLiveStatus"] == 2,
+-      data: HuyaUrlDataModel(
+-        url:
+-            "https:${utf8.decode(base64.decode(roomInfo["roomProfile"]["liveLineUrl"].toString()))}",
+-        lines: huyaLines,
+-        bitRates: huyaBiterates,
+-        uid: getUid(t: 13, e: 10),
+-      ),
++      userName: textValue(profile["nick"], limit: 64),
++      userAvatar: textValue(profile["avatar"], limit: 2048),
++      introduction: textValue(status["introduction"], limit: 1024),
++      notice: "",
++      status: _huyaIsLive(status),
++      data: data,
+       danmakuData: HuyaDanmakuArgs(
+-        ayyuid: tLiveInfo["lYyid"] ?? 0,
+-        topSid: topSid ?? 0,
+-        subSid: subSid ?? 0,
++        ayyuid: data.yyid,
++        topSid: data.channelId,
++        subSid: data.subChannelId,
+       ),
+-      url: "https://www.huya.com/$roomId",
++      url: "https://www.huya.com/$id",
+     );
+   }
+ 
+@@ -825,3 +1062,37 @@ class HuyaBitRateModel {
+     });
+   }
+ }
++
++class _HuyaPlaybackData {
++  final String roomId;
++  final Map status;
++  final Map profile;
++  final Map? stream;
++  final int yyid;
++  final int channelId;
++  final int subChannelId;
++
++  _HuyaPlaybackData({
++    required this.roomId,
++    required this.status,
++    required this.profile,
++    required this.stream,
++    required this.yyid,
++    required this.channelId,
++    required this.subChannelId,
++  });
++}
++
++class _HuyaQuality {
++  final String id;
++  final String label;
++
++  _HuyaQuality({required this.id, required this.label});
++}
++
++class _HuyaLineEntry {
++  final Map line;
++  final int order;
++
++  _HuyaLineEntry({required this.line, required this.order});
++}
