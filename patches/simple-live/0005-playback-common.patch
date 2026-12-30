@@ -1,0 +1,514 @@
+diff --git a/simple_live_core/lib/simple_live_core.dart b/simple_live_core/lib/simple_live_core.dart
+index 47d6619..b9d9673 100644
+--- a/simple_live_core/lib/simple_live_core.dart
++++ b/simple_live_core/lib/simple_live_core.dart
+@@ -7,6 +7,7 @@ export 'src/bilibili_site.dart';
+ export 'src/douyu_site.dart';
+ export 'src/douyin_site.dart';
+ export 'src/common/core_log.dart';
++export 'src/common/playback_error.dart';
+ export 'src/model/live_message.dart';
+ export 'src/danmaku/bilibili_danmaku.dart';
+ export 'src/danmaku/douyu_danmaku.dart';
+diff --git a/simple_live_core/lib/src/common/http_client.dart b/simple_live_core/lib/src/common/http_client.dart
+index 2cf15d2..eccce96 100644
+--- a/simple_live_core/lib/src/common/http_client.dart
++++ b/simple_live_core/lib/src/common/http_client.dart
+@@ -108,6 +108,7 @@ class HttpClient {
+   /// * [queryParameters] 请求参数
+   /// * [data] 内容
+   /// * [cancel] 任务取消Token
++  /// * [timeout] 覆盖默认超时时间
+   Future<dynamic> postJson(
+     String url, {
+     Map<String, dynamic>? queryParameters,
+@@ -115,12 +116,13 @@ class HttpClient {
+     Map<String, dynamic>? header,
+     bool formUrlEncoded = false,
+     CancelToken? cancel,
++    Duration? timeout,
+   }) async {
+     try {
+       queryParameters ??= {};
+       header ??= {};
+       data ??= {};
+-      var result = await dio.post(
++      var request = dio.post(
+         url,
+         queryParameters: queryParameters,
+         data: data,
+@@ -132,7 +134,11 @@ class HttpClient {
+         ),
+         cancelToken: cancel,
+       );
++      var result =
++          timeout == null ? await request : await request.timeout(timeout);
+       return result.data;
++    } on TimeoutException {
++      throw CoreError("请求超时");
+     } catch (e) {
+       if (e is DioException && e.type == DioExceptionType.badResponse) {
+         throw CoreError(e.message ?? "",
+diff --git a/simple_live_core/lib/src/common/playback_error.dart b/simple_live_core/lib/src/common/playback_error.dart
+new file mode 100644
+index 0000000..fb048c5
+--- /dev/null
++++ b/simple_live_core/lib/src/common/playback_error.dart
+@@ -0,0 +1,26 @@
++enum PlaybackErrorType {
++  offline,
++  forbidden,
++  expired,
++  verificationRequired,
++  rateLimited,
++  unsupported,
++  malformed,
++  invalidInput,
++  notFound,
++  network,
++  timeout,
++  cancelled,
++}
++
++class PlaybackException implements Exception {
++  final PlaybackErrorType type;
++  final String message;
++
++  PlaybackException(this.type, [this.message = ""]);
++
++  @override
++  String toString() {
++    return message.isEmpty ? type.name : "${type.name}: $message";
++  }
++}
+diff --git a/simple_live_core/lib/src/common/playback_utils.dart b/simple_live_core/lib/src/common/playback_utils.dart
+new file mode 100644
+index 0000000..36811bf
+--- /dev/null
++++ b/simple_live_core/lib/src/common/playback_utils.dart
+@@ -0,0 +1,326 @@
++import 'dart:convert';
++import 'dart:math';
++
++import 'package:crypto/crypto.dart';
++import 'package:dio/dio.dart';
++import 'package:simple_live_core/src/common/playback_error.dart';
++
++/// Returns true for JSON bool true or a non-zero number.
++bool flagValue(dynamic value) {
++  if (value == null) {
++    return false;
++  }
++  if (value is bool) {
++    return value;
++  }
++  if (value is num) {
++    return value != 0;
++  }
++  if (value is String) {
++    final text = value.trim().toLowerCase();
++    if (text == "true") {
++      return true;
++    }
++    if (text == "false" || text.isEmpty) {
++      return false;
++    }
++    final parsed = num.tryParse(text);
++    return parsed != null && parsed != 0;
++  }
++  return false;
++}
++
++/// Parses a non-negative integer from JSON values used by playback APIs.
++int? numberValue(dynamic value) {
++  if (value == null) {
++    return null;
++  }
++  if (value is int) {
++    return value >= 0 ? value : null;
++  }
++  if (value is double) {
++    if (!value.isFinite || value != value.truncateToDouble()) {
++      return null;
++    }
++    final result = value.toInt();
++    return result >= 0 ? result : null;
++  }
++  if (value is String) {
++    final result = int.tryParse(value.trim());
++    return result != null && result >= 0 ? result : null;
++  }
++  return null;
++}
++
++Map<dynamic, dynamic>? mapValue(dynamic value) {
++  return value is Map ? value : null;
++}
++
++List<dynamic>? arrayValue(dynamic value) {
++  return value is List ? value : null;
++}
++
++String textValue(dynamic value, {int limit = 64}) {
++  if (value == null) {
++    return "";
++  }
++  var text = value.toString().replaceAll(RegExp(r"[\x00-\x1f\x7f]"), "");
++  text = text.trim();
++  if (text.length > limit) {
++    text = text.substring(0, limit);
++  }
++  return text;
++}
++
++bool lockedKeys(dynamic value, List<String> keys) {
++  final map = mapValue(value);
++  if (map == null) {
++    return false;
++  }
++  for (final key in keys) {
++    final item = map[key];
++    if (item == null || item == false) {
++      continue;
++    }
++    if (item is String) {
++      final text = item.trim();
++      if (text.isEmpty ||
++          text.toLowerCase() == "false" ||
++          text == "0") {
++        continue;
++      }
++      return true;
++    }
++    if (numberValue(item) == 0) {
++      continue;
++    }
++    return true;
++  }
++  return false;
++}
++
++const Set<String> playLockedKeys = {
++  "drm",
++  "drm_type",
++  "is_drm",
++  "encrypted",
++  "is_encrypted",
++  "need_sign",
++  "is_paid",
++  "diamondFan",
++};
++
++const Set<String> roomLockedKeys = {
++  "is_password",
++  "ban_display",
++  "need_login",
++  "ticket_required",
++  "is_paid",
++  "drm",
++  "login_required",
++  "is_secret",
++  "mosaic_status",
++  "enableEncryption",
++};
++
++/// Validates a media endpoint and optionally upgrades HTTP to the same HTTPS host.
++Uri? parseMediaUri(
++  String raw, {
++  required List<String> hostSuffixes,
++  bool upgradeHttp = false,
++  bool allowFlv = true,
++  bool allowHls = true,
++  bool requireHls = false,
++  bool requireFlv = false,
++  int maxLength = 8192,
++}) {
++  if (raw.isEmpty ||
++      raw.length > maxLength ||
++      raw.contains('\\') ||
++      raw.contains(RegExp(r"[\s\x00-\x1f\x7f]"))) {
++    return null;
++  }
++  var value = raw;
++  if (upgradeHttp && value.startsWith("http://")) {
++    value = "https://${value.substring(7)}";
++  }
++  final uri = Uri.tryParse(value);
++  if (uri == null ||
++      uri.scheme != "https" ||
++      uri.hasPort ||
++      uri.userInfo.isNotEmpty ||
++      uri.hasFragment) {
++    return null;
++  }
++  final host = uri.host.toLowerCase();
++  if (host.isEmpty ||
++      host.split(".").any((part) => part.isEmpty) ||
++      !hostSuffixes.any((suffix) => host.endsWith(suffix))) {
++    return null;
++  }
++  final path = uri.path;
++  final hls = path.endsWith(".m3u8");
++  final flv = path.endsWith(".flv");
++  if (requireHls && !hls) {
++    return null;
++  }
++  if (requireFlv && !flv) {
++    return null;
++  }
++  if (!allowHls && hls) {
++    return null;
++  }
++  if (!allowFlv && flv) {
++    return null;
++  }
++  if (!hls && !flv) {
++    return null;
++  }
++  return uri;
++}
++
++int? _minExpiry(int? current, int? value) {
++  if (value == null) {
++    return current;
++  }
++  if (current == null || value < current) {
++    return value;
++  }
++  return current;
++}
++
++int? queryExpiry(
++  Uri uri, {
++  Set<String> numericKeys = const {"expires", "expire", "expire_time", "deadline"},
++  Set<String> hexKeys = const {"wsTime", "txTime"},
++}) {
++  int? result;
++  uri.queryParametersAll.forEach((key, values) {
++    for (final value in values) {
++      if (numericKeys.contains(key)) {
++        final parsed = int.tryParse(value);
++        if (parsed != null) {
++          result = _minExpiry(result, parsed);
++        }
++      } else if (hexKeys.contains(key)) {
++        final parsed = int.tryParse(value, radix: 16);
++        if (parsed != null) {
++          result = _minExpiry(result, parsed);
++        }
++      }
++    }
++  });
++  return result;
++}
++
++bool isExpired(int? expiresAt, {int? now}) {
++  if (expiresAt == null) {
++    return false;
++  }
++  final current = now ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
++  return expiresAt <= current;
++}
++
++String randomHex(int length) {
++  final random = Random.secure();
++  final buffer = StringBuffer();
++  for (var i = 0; i < length; i++) {
++    buffer.write(random.nextInt(16).toRadixString(16));
++  }
++  return buffer.toString();
++}
++
++String md5Hex(String value) {
++  return md5.convert(utf8.encode(value)).toString();
++}
++
++String safeDecodeQueryComponent(String value) {
++  try {
++    return Uri.decodeComponent(value);
++  } catch (_) {
++    return "";
++  }
++}
++
++Map<String, String> parseRawQuery(String query) {
++  final result = <String, String>{};
++  if (query.isEmpty) {
++    return result;
++  }
++  for (final part in query.split("&")) {
++    if (part.isEmpty) {
++      continue;
++    }
++    final index = part.indexOf("=");
++    final key = index == -1 ? part : part.substring(0, index);
++    final value = index == -1 ? "" : part.substring(index + 1);
++    final decodedKey = safeDecodeQueryComponent(key);
++    if (decodedKey.isEmpty || result.containsKey(decodedKey)) {
++      continue;
++    }
++    result[decodedKey] = safeDecodeQueryComponent(value);
++  }
++  return result;
++}
++
++String encodeQueryPairs(List<MapEntry<String, String>> pairs) {
++  return pairs
++      .map((entry) =>
++          "${Uri.encodeQueryComponent(entry.key)}=${Uri.encodeQueryComponent(entry.value)}")
++      .join("&");
++}
++
++void checkPlaybackCancel(CancelToken? cancel) {
++  if (cancel?.isCancelled ?? false) {
++    throw PlaybackException(PlaybackErrorType.cancelled, "Request cancelled");
++  }
++}
++
++int? videoCodecRank(dynamic name) {
++  final text = name?.toString().toLowerCase();
++  if (text == "h264" || text == "avc" || text == "avc1") {
++    return 0;
++  }
++  if (text == "hevc" || text == "h265" || text == "hvc1" || text == "hev1") {
++    return 1;
++  }
++  return null;
++}
++
++String videoCodecName(int? rank) {
++  if (rank == 0) {
++    return "avc";
++  }
++  if (rank == 1) {
++    return "hevc";
++  }
++  return "unknown";
++}
++
++PlaybackException playbackErrorFromDio(Object error) {
++  if (error is PlaybackException) {
++    return error;
++  }
++  if (error is DioException) {
++    if (error.type == DioExceptionType.cancel) {
++      return PlaybackException(PlaybackErrorType.cancelled, "Request cancelled");
++    }
++    if (error.type == DioExceptionType.connectionTimeout ||
++        error.type == DioExceptionType.receiveTimeout ||
++        error.type == DioExceptionType.sendTimeout) {
++      return PlaybackException(PlaybackErrorType.timeout, "Request timeout");
++    }
++    final status = error.response?.statusCode;
++    if (status == 404) {
++      return PlaybackException(PlaybackErrorType.notFound, "Not found");
++    }
++    if (status == 429) {
++      return PlaybackException(PlaybackErrorType.rateLimited, "Rate limited");
++    }
++    if (status == 401 || status == 403 || status == 412) {
++      return PlaybackException(PlaybackErrorType.forbidden, "Forbidden");
++    }
++    return PlaybackException(PlaybackErrorType.network, "Network error");
++  }
++  return PlaybackException(PlaybackErrorType.network, error.toString());
++}
+diff --git a/simple_live_core/lib/src/interface/live_site.dart b/simple_live_core/lib/src/interface/live_site.dart
+index b5770b9..b40cc8c 100644
+--- a/simple_live_core/lib/src/interface/live_site.dart
++++ b/simple_live_core/lib/src/interface/live_site.dart
+@@ -1,3 +1,4 @@
++import 'package:dio/dio.dart';
+ import 'package:simple_live_core/src/model/live_anchor_item.dart';
+ 
+ import '../interface/live_danmaku.dart';
+@@ -68,13 +69,16 @@ class LiveSite {
+ 
+   /// 读取房间清晰度
+   Future<List<LivePlayQuality>> getPlayQualites(
+-      {required LiveRoomDetail detail}) {
++      {required LiveRoomDetail detail, CancelToken? cancel}) {
+     return Future.value(<LivePlayQuality>[]);
+   }
+ 
+   /// 读取播放链接
+-  Future<LivePlayUrl> getPlayUrls(
+-      {required LiveRoomDetail detail, required LivePlayQuality quality}) {
++  Future<LivePlayUrl> getPlayUrls({
++    required LiveRoomDetail detail,
++    required LivePlayQuality quality,
++    CancelToken? cancel,
++  }) {
+     return Future.value(LivePlayUrl(urls: []));
+   }
+ 
+diff --git a/simple_live_core/lib/src/model/live_play_url.dart b/simple_live_core/lib/src/model/live_play_url.dart
+index 7ec10e8..90f30a4 100644
+--- a/simple_live_core/lib/src/model/live_play_url.dart
++++ b/simple_live_core/lib/src/model/live_play_url.dart
+@@ -1,5 +1,43 @@
+ import 'dart:convert';
+ 
++class LivePlaySource {
++  final String url;
++  final Map<String, String> headers;
++  final String protocol;
++  final String? qualityId;
++  final String? lineId;
++  final int? expiresAt;
++  final String? videoCodec;
++  final String? label;
++
++  LivePlaySource({
++    required this.url,
++    required this.headers,
++    required this.protocol,
++    this.qualityId,
++    this.lineId,
++    this.expiresAt,
++    this.videoCodec,
++    this.label,
++  });
++
++  bool get isHls => protocol == "hls";
++
++  @override
++  String toString() {
++    return json.encode({
++      "url": url,
++      "headers": headers,
++      "protocol": protocol,
++      "qualityId": qualityId,
++      "lineId": lineId,
++      "expiresAt": expiresAt,
++      "videoCodec": videoCodec,
++      "label": label,
++    });
++  }
++}
++
+ class LivePlayUrl {
+   /// 播放地址
+   final List<String> urls;
+@@ -7,9 +45,13 @@ class LivePlayUrl {
+   /// 请求头
+   final Map<String, String>? headers;
+ 
++  /// Structured playback sources aligned with the Rust implementation.
++  final List<LivePlaySource>? sources;
++
+   LivePlayUrl({
+     required this.urls,
+     this.headers,
++    this.sources,
+   });
+ 
+   @override
+@@ -17,6 +59,7 @@ class LivePlayUrl {
+     return json.encode({
+       "urls": urls,
+       "headers": headers.toString(),
++      "sources": sources?.map((e) => e.toString()).toList(),
+     });
+   }
+ }
